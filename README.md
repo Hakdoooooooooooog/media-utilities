@@ -1,13 +1,13 @@
 # Media Utilities
 
-A local desktop utility suite built with Python and CustomTkinter for target-size MP4 video compression and offline image background removal.
+A local desktop utility suite built with Python and CustomTkinter for target-size MP4 video compression, offline image background removal, and PDF document/image operations.
 
 ## Features
 
-- **Unified Desktop GUI (`gui.py`):**
-  - Switch seamlessly between **Compress Video** and **Remove BG** modes from a single interface.
-  - Persistent user settings and custom profiles saved automatically to `config.json`.
-  - Background worker threading with live progress bar, theme status states, hover tooltips, and an Activity Log.
+- **Modular Desktop GUI (`gui.py` + `shared/`):**
+  - Switch seamlessly between **Compress Video**, **Remove BG**, and **PDF Tools** from a single interface.
+  - Persistent user settings and profiles (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) with live `Saved` / `● Modified` status and auto-save to `config.json`.
+  - Background worker threading with live progress bar, completion/error theme states, hover tooltips, and an Activity Log.
 - **Target-Size MP4 Compression (`builders/compress_video/compress.py`):**
   - Compresses videos to a specific target file size (MB) with a 5% container overhead buffer.
   - Supports CPU (`libx264`, `libx265`) and automatic hardware encoder detection (`NVENC`, `AMF`, `QSV`).
@@ -18,6 +18,11 @@ A local desktop utility suite built with Python and CustomTkinter for target-siz
   - Supports `u2netp`, `u2net`, and `isnet-general-use` models, optional alpha matting, and transparent or solid-color backdrops (`Transparent`, `White`, `Black`, `Green`).
   - Caches downloaded `.onnx` model weights inside the project folder (`.u2net/`) rather than the user home directory.
   - Outputs atomically to `bg_removed/<name>_nobg.png` by default.
+- **PDF Tools (`builders/pdf_tools/pdf_ops.py`):**
+  - **Merge PDFs:** Combine multiple PDF files in custom order (`Up` / `Down`) into a single PDF.
+  - **Split / Extract Pages:** Extract specific 1-based pages or ranges (e.g., `1-3, 5, 8-10`) into a new PDF.
+  - **Images to PDF:** Convert one or more images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tiff`) into a multi-page PDF with EXIF orientation correction and alpha flattening.
+  - Outputs atomically to `pdf_out/` by default.
 
 ## Project Structure
 
@@ -26,17 +31,29 @@ utilities/
 ├── .u2net/                         # Project-local ONNX model cache (auto-created, gitignored)
 ├── bg_removed/                     # Default output directory for background-removed images
 ├── compressed/                     # Default output directory for compressed MP4 videos
+├── pdf_out/                        # Default output directory for generated PDFs
 ├── builders/
 │   ├── bg_remove/
 │   │   ├── __init__.py
 │   │   └── remover.py              # Image background removal worker & session cache
-│   └── compress_video/
+│   ├── compress_video/
+│   │   ├── __init__.py
+│   │   └── compress.py             # Target-size MP4 compressor & FFmpeg probing
+│   └── pdf_tools/
 │       ├── __init__.py
-│       └── compress.py             # Target-size MP4 compressor & FFmpeg probing
+│       └── pdf_ops.py              # PDF merge, page range extraction & image-to-PDF
 ├── shared/
+│   ├── panels/
+│   │   ├── __init__.py
+│   │   ├── bg_panel.py             # Remove BG UI panel
+│   │   ├── compress_panel.py       # Compress Video UI panel
+│   │   └── pdf_panel.py            # PDF Tools UI panel
 │   ├── __init__.py
 │   ├── config_store.py             # Persistent settings & profile management (config.json)
-│   └── ui_helpers.py               # Hover tooltips, log stream & theme constants
+│   ├── job_footer.py               # Run/Cancel/Open Folder controls, progress & activity log
+│   ├── profile_bar.py              # Profile selector & CRUD actions
+│   ├── ui_helpers.py               # Hover tooltips & log stream
+│   └── ui_styles.py                # Theme colors, tuple font specs & card helpers
 ├── .gitignore
 ├── config.json                     # Auto-generated user settings & profiles (gitignored)
 ├── gui.py                          # Main CustomTkinter application entry point
@@ -60,28 +77,38 @@ utilities/
 
 2. **Create and activate a virtual environment:**
    - **Using `uv` (recommended):**
+
      ```bash
      uv venv
      ```
+
    - **Using standard `python`:**
+
      ```bash
      python -m venv .venv
      ```
 
    Activate the virtual environment:
    - **Git Bash / UCRT64 (Windows):**
+
      ```bash
      source .venv/Scripts/activate
      ```
+
    - **Command Prompt (`cmd`):**
+
      ```cmd
      .venv\Scripts\activate
      ```
+
    - **PowerShell:**
+
      ```powershell
      .venv\Scripts\Activate.ps1
      ```
+
    - **macOS / Linux:**
+
      ```bash
      source .venv/bin/activate
      ```
@@ -95,6 +122,7 @@ utilities/
    _(Or `pip install -r requirements.txt` if using standard `pip`.)_
 
 4. **Verify FFmpeg is available:**
+
    ```bash
    ffmpeg -version
    ffprobe -version
@@ -121,19 +149,22 @@ python gui.py
 1. Select **Remove BG** in the top mode switcher.
 2. Click **Browse** to select an image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tiff`). The output defaults to `bg_removed/<name>_nobg.png`.
 3. Select a **Model** (`u2netp` for fast cutouts, `u2net` or `isnet-general-use` for finer detail) and **Backdrop** (`Transparent`, `White`, `Black`, or `Green`).
-4. Optionally enable **Alpha Matting** for hair/fur edge refinement or **Force Overwrite**.
+4. Optionally enable **Alpha Matting** for fine edge refinement or **Force Overwrite**.
 5. Click **Remove BG**. Model weights download automatically into `.u2net/` on first run.
+
+#### PDF Tools Workflow
+
+1. Select **PDF Tools** in the top mode switcher.
+2. Choose an **Operation** (**Merge PDFs**, **Split / Extract Pages**, or **Images to PDF**).
+3. Add files using the list buttons, reorder items with **Up** / **Down** (for merging or image-to-PDF), and enter **Pages to Extract** (e.g., `1-3, 5`) when splitting/extracting.
+4. Click **Run PDF Tool** to save into `pdf_out/` (or a custom **Save As** path).
 
 #### Profiles & Auto-Save
 
 - Any setting change auto-saves to `config.json` and reloads on next launch.
-- Use **Save**, **Save As**, and **Delete** in the **Profile** bar to manage reusable presets (e.g., `Discord 25MB`, `Product Cutout`).
-
----
+- Use **Save**, **New**, **Duplicate**, **Rename**, and **Delete** in the **Profile** bar to manage reusable presets across tools.
 
 ### 2. Command-Line Usage (`compress.py`)
-
-You can run the video compressor directly from the terminal without opening the GUI:
 
 ```bash
 # Compress a video to ~25 MB using default CPU settings
@@ -146,18 +177,15 @@ python -m builders.compress_video.compress input.mp4 50 --gpu --hevc --max-heigh
 python -m builders.compress_video.compress input.mp4 15 -o compressed/clip_15mb.mp4 --force
 ```
 
----
-
 ### 3. Python Module Usage
 
-You can also import either utility directly in your own scripts:
-
 ```python
-from builders.compress_video.compress import compress_to_target_size
 from builders.bg_remove.remover import remove_image_background
+from builders.compress_video.compress import compress_to_target_size
+from builders.pdf_tools.pdf_ops import images_to_pdf, merge_pdfs, split_extract_pdf
 
 # Compress a video to 50 MB
-compressed_file = compress_to_target_size(
+compress_to_target_size(
     input_path="sample.mp4",
     target_mb=50,
     preset="medium",
@@ -166,10 +194,15 @@ compressed_file = compress_to_target_size(
 )
 
 # Remove background with a transparent output
-cutout_file = remove_image_background(
+remove_image_background(
     input_path="portrait.jpg",
     model="u2netp",
-    bg_color=None,  # None = Transparent; or "White", "#ffffff", etc.
+    bg_color=None,
     force=True,
 )
+
+# Merge PDFs, extract page ranges, or convert images to PDF
+merge_pdfs(["doc1.pdf", "doc2.pdf"], force=True)
+split_extract_pdf("report.pdf", page_ranges="1-2, 5", force=True)
+images_to_pdf(["scan1.png", "scan2.png"], force=True)
 ```
