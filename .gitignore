@@ -1,0 +1,43 @@
+# Virtual environments & Python bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+
+# Project-local ONNX / rembg model weights & caches
+.u2net/
+.cache/
+*.onnx
+
+# Generated media outputs & temporary files
+compressed/
+bg_removed/
+pdf_out/
+*.tmp
+*.temp
+ffmpeg2pass-*.log
+ffmpeg2pass-*.log.mbtree
+
+# Local user state & saved profiles
+config.json
+profiles.json
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# IDE & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store
