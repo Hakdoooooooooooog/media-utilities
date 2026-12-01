@@ -263,7 +263,10 @@ def reveal_in_file_manager(file_path: str | None, fallback_dir: str) -> tuple[bo
         try:
             if os.name == "nt":
                 explorer = resolve_system_binary("explorer.exe")
-                subprocess.Popen([explorer, f"/select,{abs_file}"])
+                if '"' in abs_file:
+                    raise OSError("Unsupported quote character in file path.")
+                # Explorer expects `/select,` unquoted immediately before the quoted target path.
+                subprocess.Popen(f'"{explorer}" /select,"{abs_file}"', executable=explorer)
                 return True, f"Revealed '{os.path.basename(abs_file)}'."
             if sys.platform == "darwin":
                 subprocess.Popen(["open", "-R", abs_file])
