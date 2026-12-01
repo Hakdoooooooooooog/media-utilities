@@ -36,6 +36,8 @@ Write-Host "Building dist\MediaUtilities\MediaUtilities.exe ..." -ForegroundColo
     --collect-all tkinterdnd2 `
     --collect-data rembg `
     --collect-all onnxruntime `
+    --recursive-copy-metadata rembg `
+    --recursive-copy-metadata pymatting `
     gui.py
 
 $distDir = Join-Path $PSScriptRoot "dist\MediaUtilities"
