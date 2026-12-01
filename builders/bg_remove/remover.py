@@ -1,109 +1,135 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import contextlib
 import io
 import os
-import shutil
 import tempfile
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
-import urllib.request
 
-from shared.config_store import BASE_DIR
+from shared.constants import BG_MODELS, GITHUB_ALLOWED_HOSTS, GITHUB_REPO, IMAGE_EXTS
+from shared.job_runner import JobCancelledError
+from shared.logging_setup import get_logger
+from shared.paths import APP_PATHS
+from shared.security import download_file_verified, verify_file_digest
 
 if TYPE_CHECKING:
     from PIL import Image
 
-SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
-BG_MODELS = ["u2netp", "u2net", "isnet-general-use"]
-MODEL_CACHE_DIR = os.path.join(BASE_DIR, ".u2net")
-NUMBA_CACHE_DIR = os.path.join(BASE_DIR, ".numba_cache")
+logger = get_logger(__name__)
 
-# Exact preprocessing specs matching rembg's U2Net / ISNet sessions
+SUPPORTED_IMAGE_EXTS = set(IMAGE_EXTS)
+MODEL_CACHE_DIR = APP_PATHS.model_cache_dir
+NUMBA_CACHE_DIR = APP_PATHS.numba_cache_dir
+MAX_MODEL_BYTES = 250 * 1024 * 1024
+MAX_SESSION_CACHE = 2
+
 _MODEL_SPECS: dict[str, dict[str, Any]] = {
     "u2netp": {
         "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+        "sha256": "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
+        "md5": "8e83ca70e441ab06c318d82300c84806",
         "size": (320, 320),
         "mean": (0.485, 0.456, 0.406),
         "std": (0.229, 0.224, 0.225),
     },
     "u2net": {
         "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx",
+        "sha256": "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
+        "md5": "60024c5c889badc19c04ad937298a77b",
         "size": (320, 320),
         "mean": (0.485, 0.456, 0.406),
         "std": (0.229, 0.224, 0.225),
     },
     "isnet-general-use": {
         "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
+        "sha256": "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a",
+        "md5": "fc16ebd8b0c10d971d3513d564d01e29",
         "size": (1024, 1024),
         "mean": (0.5, 0.5, 0.5),
         "std": (1.0, 1.0, 1.0),
     },
 }
 
-_ORT_SESSION_CACHE: dict[str, Any] = {}
-_REMBG_SESSION_CACHE: dict[str, Any] = {}
+_CACHE_LOCK = threading.Lock()
+_ORT_SESSION_CACHE: OrderedDict[str, Any] = OrderedDict()
+_REMBG_SESSION_CACHE: OrderedDict[str, Any] = OrderedDict()
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Background removal cancelled.")
+
+
+def _cache_put(cache: OrderedDict[str, Any], key: str, value: Any) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > MAX_SESSION_CACHE:
+        cache.popitem(last=False)
 
 
 def _resolve_model_path(
-    model_name: str, progress_callback: Callable[[str, float], None] | None = None
+    model_name: str,
+    progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
-    """Finds an existing .onnx weight file or downloads it directly with live progress."""
+    """Finds a verified .onnx weight file or downloads it with mandatory SHA-256 verification."""
+    _check_cancelled(cancel_event)
     os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
+    spec = _MODEL_SPECS[model_name]
     candidates = [
         os.path.join(MODEL_CACHE_DIR, f"{model_name}.onnx"),
         os.path.join(MODEL_CACHE_DIR, "models", model_name, f"{model_name}.onnx"),
     ]
     for path in candidates:
         if os.path.isfile(path) and os.path.getsize(path) > 1024:
-            return path
+            try:
+                verify_file_digest(path, expected_sha256=spec["sha256"], expected_md5=spec["md5"])
+                return path
+            except ValueError:
+                logger.warning("Cached model '%s' failed checksum; re-downloading.", path)
 
     dest_path = candidates[0]
-    url = _MODEL_SPECS[model_name]["url"]
-    print(f"Downloading model '{model_name}'...")
+    logger.info("Downloading verified model '%s'...", model_name)
     if progress_callback is not None:
         progress_callback(f"Downloading {model_name}...", 0.05)
 
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "MediaUtilities/1.0 (+https://github.com/Hakdoooooooooooog/media-utilities)"},
-    )
-    tmp_path = f"{dest_path}.tmp"
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out_f:
-            total = int(resp.headers.get("Content-Length") or 0)
-            done = 0
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                out_f.write(chunk)
-                done += len(chunk)
-                if progress_callback is not None and total > 0:
-                    mb_done = done / (1024 * 1024)
-                    mb_tot = total / (1024 * 1024)
-                    frac = 0.05 + min(done / total, 1.0) * 0.35
-                    progress_callback(f"Downloading {model_name} ({mb_done:.1f}/{mb_tot:.1f} MB)...", frac)
-        os.replace(tmp_path, dest_path)
-    except BaseException:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
+    def _dl_prog(msg: str, frac: float) -> None:
+        if progress_callback is not None:
+            progress_callback(msg, 0.05 + min(max(frac, 0.0), 1.0) * 0.35)
 
+    download_file_verified(
+        spec["url"],
+        dest_path,
+        allowed_hosts=GITHUB_ALLOWED_HOSTS,
+        max_bytes=MAX_MODEL_BYTES,
+        timeout=60,
+        expected_sha256=spec["sha256"],
+        expected_md5=spec["md5"],
+        headers={"User-Agent": f"MediaUtilities/1.0 (+https://github.com/{GITHUB_REPO})"},
+        cancel_event=cancel_event,
+        progress_cb=_dl_prog,
+        label=f"Downloading {model_name}",
+    )
     return dest_path
 
 
 def _get_ort_session(
-    model_name: str, progress_callback: Callable[[str, float], None] | None = None
+    model_name: str,
+    progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     """Loads an ONNX Runtime session directly (bypasses slow rembg/pymatting/numba import)."""
-    session = _ORT_SESSION_CACHE.get(model_name)
-    if session is not None:
-        return session
+    with _CACHE_LOCK:
+        session = _ORT_SESSION_CACHE.get(model_name)
+        if session is not None:
+            _ORT_SESSION_CACHE.move_to_end(model_name)
+            return session
 
-    model_path = _resolve_model_path(model_name, progress_callback)
+    model_path = _resolve_model_path(model_name, progress_callback, cancel_event=cancel_event)
+    _check_cancelled(cancel_event)
     if progress_callback is not None:
         progress_callback(f"Loading model ({model_name})...", 0.45)
 
@@ -113,20 +139,23 @@ def _get_ort_session(
     sess_opts.log_severity_level = 3
     providers = ["CPUExecutionProvider"]
     session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=providers)
-    _ORT_SESSION_CACHE[model_name] = session
+    with _CACHE_LOCK:
+        _cache_put(_ORT_SESSION_CACHE, model_name, session)
     return session
 
 
 def _predict_cutout_fast(
-    src_img: "Image.Image",
+    src_img: Image.Image,
     model_name: str,
     progress_callback: Callable[[str, float], None] | None = None,
-) -> "Image.Image":
+    cancel_event: threading.Event | None = None,
+) -> Image.Image:
     """Fast direct ONNX inference (typically <1.5s cold start, no numba/pymatting JIT)."""
     import numpy as np
     from PIL import Image, ImageOps
 
-    session = _get_ort_session(model_name, progress_callback)
+    session = _get_ort_session(model_name, progress_callback, cancel_event=cancel_event)
+    _check_cancelled(cancel_event)
     spec = _MODEL_SPECS[model_name]
 
     if progress_callback is not None:
@@ -148,8 +177,9 @@ def _predict_cutout_fast(
 
     input_name = session.get_inputs()[0].name
     ort_outs = session.run(None, {input_name: inp})
-    pred = np.asarray(ort_outs[0], dtype=np.float32)[:, 0, :, :]
+    _check_cancelled(cancel_event)
 
+    pred = np.asarray(ort_outs[0], dtype=np.float32)[:, 0, :, :]
     ma = float(np.max(pred))
     mi = float(np.min(pred))
     denom = ma - mi
@@ -159,15 +189,23 @@ def _predict_cutout_fast(
     mask = Image.fromarray(mask_arr, mode="L").resize(rgba_src.size, Image.Resampling.LANCZOS)
     cutout = Image.new("RGBA", rgba_src.size, (0, 0, 0, 0))
     cutout.paste(rgba_src, (0, 0), mask)
+    mask.close()
+    rgba_src.close()
+    rgb.close()
+    if oriented is not src_img:
+        oriented.close()
     return cutout
 
 
 def _predict_cutout_alpha_matting(
-    src_img: "Image.Image",
+    src_img: Image.Image,
     model_name: str,
     progress_callback: Callable[[str, float], None] | None = None,
-) -> "Image.Image":
+    cancel_event: threading.Event | None = None,
+) -> Image.Image:
     """Fallback to rembg only when Alpha Matting is explicitly enabled (caches Numba JIT)."""
+    _resolve_model_path(model_name, progress_callback, cancel_event=cancel_event)
+    _check_cancelled(cancel_event)
     os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
     os.makedirs(NUMBA_CACHE_DIR, exist_ok=True)
     os.environ["U2NET_HOME"] = MODEL_CACHE_DIR
@@ -179,16 +217,30 @@ def _predict_cutout_alpha_matting(
     from PIL import Image, ImageOps
     from rembg import new_session, remove
 
-    session = _REMBG_SESSION_CACHE.get(model_name)
+    with _CACHE_LOCK:
+        session = _REMBG_SESSION_CACHE.get(model_name)
+        if session is not None:
+            _REMBG_SESSION_CACHE.move_to_end(model_name)
+
     if session is None:
         session = new_session(model_name)
-        _REMBG_SESSION_CACHE[model_name] = session
+        with _CACHE_LOCK:
+            _cache_put(_REMBG_SESSION_CACHE, model_name, session)
 
+    _check_cancelled(cancel_event)
     if progress_callback is not None:
         progress_callback("Refining edges with alpha matting...", 0.55)
 
-    rgba_src = ImageOps.exif_transpose(src_img).convert("RGBA")
-    raw_cutout = remove(rgba_src, session=session, alpha_matting=True)
+    oriented = ImageOps.exif_transpose(src_img)
+    rgba_src = oriented.convert("RGBA")
+    try:
+        raw_cutout = remove(rgba_src, session=session, alpha_matting=True)
+    finally:
+        rgba_src.close()
+        if oriented is not src_img:
+            oriented.close()
+
+    _check_cancelled(cancel_event)
     if isinstance(raw_cutout, Image.Image):
         return raw_cutout.convert("RGBA")
     if isinstance(raw_cutout, (bytes, bytearray)):
@@ -210,6 +262,28 @@ def build_bg_output_path(
     return os.path.abspath(os.path.join(output_dir, f"{stem}_nobg.png"))
 
 
+def _save_image_for_ext(final_img: Image.Image, temp_path: str, out_ext: str) -> None:
+    ext = out_ext.lower()
+    if ext in (".jpg", ".jpeg"):
+        rgb = final_img.convert("RGB")
+        try:
+            rgb.save(temp_path, format="JPEG", quality=95)
+        finally:
+            rgb.close()
+    elif ext == ".webp":
+        final_img.save(temp_path, format="WEBP", quality=92)
+    elif ext == ".bmp":
+        rgb = final_img.convert("RGB")
+        try:
+            rgb.save(temp_path, format="BMP")
+        finally:
+            rgb.close()
+    elif ext in (".tif", ".tiff"):
+        final_img.save(temp_path, format="TIFF")
+    else:
+        final_img.save(temp_path, format="PNG")
+
+
 def remove_image_background(
     input_path: str,
     output_path: str | None = None,
@@ -219,8 +293,10 @@ def remove_image_background(
     bg_color: str | None = None,
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Removes the background from an image and saves the result atomically."""
+    _check_cancelled(cancel_event)
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"Input file not found: {input_path}")
@@ -249,36 +325,46 @@ def remove_image_background(
 
     with Image.open(input_abs) as src_img:
         if alpha_matting:
-            cutout = _predict_cutout_alpha_matting(src_img, model, progress_callback)
+            cutout = _predict_cutout_alpha_matting(
+                src_img, model, progress_callback, cancel_event=cancel_event
+            )
         else:
-            cutout = _predict_cutout_fast(src_img, model, progress_callback)
+            cutout = _predict_cutout_fast(
+                src_img, model, progress_callback, cancel_event=cancel_event
+            )
 
+    _check_cancelled(cancel_event)
+    final_img: Image.Image = cutout
+    try:
         if bg_color and bg_color.strip().lower() not in ("", "none", "transparent"):
             if progress_callback is not None:
                 progress_callback("Compositing background...", 0.85)
-            rgb = ImageColor.getrgb(bg_color.strip())
+            rgb = ImageColor.getrgb(bg_color.strip())[:3]
             backdrop = Image.new("RGBA", cutout.size, (*rgb, 255))
-            final_img = Image.alpha_composite(backdrop, cutout)
-        else:
-            final_img = cutout
+            try:
+                final_img = Image.alpha_composite(backdrop, cutout)
+            finally:
+                backdrop.close()
 
         out_ext = os.path.splitext(output_abs)[1].lower() or ".png"
         fd, temp_path = tempfile.mkstemp(suffix=out_ext, dir=dest_dir or ".")
         os.close(fd)
         try:
-            if out_ext in (".jpg", ".jpeg"):
-                final_img.convert("RGB").save(temp_path, quality=95)
-            else:
-                final_img.save(temp_path, format="PNG")
+            _save_image_for_ext(final_img, temp_path, out_ext)
             os.replace(temp_path, output_abs)
         except BaseException:
             if os.path.exists(temp_path):
-                os.remove(temp_path)
+                with contextlib.suppress(OSError):
+                    os.remove(temp_path)
             raise
+    finally:
+        if final_img is not cutout:
+            final_img.close()
+        cutout.close()
 
     if progress_callback is not None:
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Saved: '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info("Saved cutout: '%s' (%.1f KB)", output_abs, out_kb)
     return output_abs
