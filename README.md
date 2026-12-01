@@ -29,7 +29,7 @@ A fast, offline-first desktop utility suite built with Python and CustomTkinter 
   - Outputs to `compressed/<name>_compressed.<ext>` by default.
 
 - **Local Image Background Removal (`builders/bg_remove/remover.py`):**
-  - Runs `u2netp`, `u2net`, and `isnet-general-use` directly through `onnxruntime` for ~1–2s cold-start cutouts without eager `pymatting`/`numba` JIT delays.
+  - Runs `u2netp`, `u2net`, `isnet-general-use`, and `birefnet-general-lite` directly through `onnxruntime` for ~1–10s cold-start cutouts without eager `pymatting`/`numba` JIT delays.
   - Lazily loads `rembg` only when **Alpha Matting** is enabled (persisting Numba's JIT cache to `.numba_cache/`), and supports transparent or solid backdrops (`Transparent`, `White`, `Black`, `Green`).
   - Side-by-side **Input → Output** checkerboard preview, multi-image batch queueing, **Paste** from clipboard, and **Copy Result** / **Auto-Copy Result** to clipboard.
   - Caches `.onnx` weights locally in `.u2net/` and saves atomically to `bg_removed/<name>_nobg.png`.

@@ -73,7 +73,7 @@ VALID_MAX_FPS: tuple[str, ...] = ("Auto (cap 60)", "Original", "60", "30", "24")
 VALID_AUDIO_BITRATES: tuple[str, ...] = ("Auto", "192k", "128k", "96k", "64k", "48k", "Mute")
 MAX_HEIGHT_OPTIONS: tuple[str, ...] = ("Auto", "2160", "1080", "720", "480", "360")
 
-BG_MODELS: list[str] = ["u2netp", "u2net", "isnet-general-use"]
+BG_MODELS: list[str] = ["u2netp", "u2net", "isnet-general-use", "birefnet-general-lite"]
 BG_BACKDROP_OPTIONS: tuple[str, ...] = ("Transparent", "White", "Black", "Green")
 
 PDF_MODES: list[str] = [op.value for op in PdfOperation]

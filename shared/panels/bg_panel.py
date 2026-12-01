@@ -271,7 +271,11 @@ class RemoveBgPanel(BaseToolPanel):
         mdl_menu.grid(row=1, column=0, padx=6, pady=(0, 4), sticky="ew")
         self._add_tooltip(
             [mdl_lbl, mdl_menu],
-            "u2netp: fastest (~4 MB). u2net: balanced (~176 MB). isnet-general-use: crispest edges (~179 MB).",
+            (
+                "u2netp: fastest (~4 MB). u2net: balanced (~176 MB). "
+                "isnet-general-use: crisp edges (~179 MB). "
+                "birefnet-general-lite: highest accuracy on fur & low-contrast backgrounds (~214 MB)."
+            ),
         )
 
         col_lbl = ctk.CTkLabel(grid, text="Backdrop", font=FONT_SMALL, text_color=TEXT_SECONDARY)

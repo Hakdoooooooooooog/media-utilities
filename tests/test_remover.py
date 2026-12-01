@@ -10,6 +10,7 @@ from builders.bg_remove.remover import (
     _MODEL_SPECS,
     MAX_SESSION_CACHE,
     _cache_put,
+    _predict_cutout_fast,
     _save_image_for_ext,
     remove_image_background,
 )
@@ -55,3 +56,41 @@ def test_remover_respects_cancel_event(tmp_path) -> None:
     ev.set()
     with pytest.raises(JobCancelledError):
         remove_image_background(str(src), output_dir=str(tmp_path), cancel_event=ev)
+
+
+def test_predict_cutout_fast_applies_sigmoid_when_configured(monkeypatch) -> None:
+    import numpy as np
+
+    class _FakeInput:
+        name = "input_image"
+
+    class _FakeSession:
+        @staticmethod
+        def get_inputs():
+            return [_FakeInput()]
+
+        @staticmethod
+        def run(_outputs, _feed):
+            # Half negative logits (background) and half positive logits (foreground)
+            logits = np.full((1, 1, 8, 8), -8.0, dtype=np.float32)
+            logits[:, :, :, 4:] = 8.0
+            return [logits]
+
+    assert "birefnet-general-lite" in BG_MODELS
+    assert _MODEL_SPECS["birefnet-general-lite"].get("apply_sigmoid") is True
+    monkeypatch.setattr(
+        "builders.bg_remove.remover._get_ort_session",
+        lambda _model, _cb=None, cancel_event=None: _FakeSession(),
+    )
+
+    src = Image.new("RGB", (8, 8), (200, 150, 100))
+    try:
+        cutout = _predict_cutout_fast(src, "birefnet-general-lite")
+        try:
+            alpha = cutout.getchannel("A")
+            assert alpha.getpixel((0, 0)) < 10
+            assert alpha.getpixel((7, 0)) > 245
+        finally:
+            cutout.close()
+    finally:
+        src.close()

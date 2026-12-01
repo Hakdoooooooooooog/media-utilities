@@ -51,6 +51,15 @@ _MODEL_SPECS: dict[str, dict[str, Any]] = {
         "mean": (0.5, 0.5, 0.5),
         "std": (1.0, 1.0, 1.0),
     },
+    "birefnet-general-lite": {
+        "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx",
+        "sha256": "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
+        "md5": "4fab47adc4ff364be1713e97b7e66334",
+        "size": (1024, 1024),
+        "mean": (0.485, 0.456, 0.406),
+        "std": (0.229, 0.224, 0.225),
+        "apply_sigmoid": True,
+    },
 }
 
 _CACHE_LOCK = threading.Lock()
@@ -180,6 +189,8 @@ def _predict_cutout_fast(
     _check_cancelled(cancel_event)
 
     pred = np.asarray(ort_outs[0], dtype=np.float32)[:, 0, :, :]
+    if spec.get("apply_sigmoid"):
+        pred = 1.0 / (1.0 + np.exp(-np.clip(pred, -60.0, 60.0)))
     ma = float(np.max(pred))
     mi = float(np.min(pred))
     denom = ma - mi
