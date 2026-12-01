@@ -8,6 +8,8 @@ import sys
 import tempfile
 from tqdm import tqdm
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 NVENC_PRESET_MAP = {
     "ultrafast": "p1",
     "superfast": "p2",
@@ -33,8 +35,19 @@ AMF_QUALITY_MAP = {
 }
 
 
+def _app_base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
 def find_binary(name: str) -> str:
-    """Finds ffmpeg/ffprobe in PATH, falling back to WinGet's Links folder on Windows."""
+    """Finds ffmpeg/ffprobe in local tools/ffmpeg/, PATH, or WinGet Links folder on Windows."""
+    exe_name = f"{name}.exe" if os.name == "nt" else name
+    local_bin = os.path.join(_app_base_dir(), "tools", "ffmpeg", exe_name)
+    if os.path.isfile(local_bin):
+        return local_bin
+
     path = shutil.which(name)
     if path:
         return path
@@ -48,7 +61,7 @@ def find_binary(name: str) -> str:
             return winget_bin
 
     raise EnvironmentError(
-        f"'{name}' not found in PATH or WinGet Links folder. Install FFmpeg first."
+        f"'{name}' not found in local tools/ffmpeg, PATH, or WinGet Links folder."
     )
 
 
@@ -73,6 +86,7 @@ def detect_gpu_encoder(ffmpeg_bin: str, use_hevc: bool) -> tuple[str, str] | Non
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW,
         )
         if test.returncode == 0:
             return vendor, codec
@@ -94,6 +108,7 @@ def probe_video(input_path: str, ffprobe_bin: str) -> tuple[float, bool, int]:
         stderr=subprocess.PIPE,
         text=True,
         check=True,
+        creationflags=_NO_WINDOW,
     )
     data = json.loads(result.stdout)
     duration = float(data.get("format", {}).get("duration", 0))
@@ -182,6 +197,7 @@ def run_ffmpeg_with_progress(
             text=True,
             bufsize=1,
             cwd=cwd,
+            creationflags=_NO_WINDOW,
         )
 
         try:
@@ -237,7 +253,7 @@ def compress_to_target_size(
     threads: int | None = None,
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
-):
+) -> str | None:
     """Compresses an MP4 file to a target size in MB with broad playback compatibility."""
     ffmpeg_bin = find_binary("ffmpeg")
     ffprobe_bin = find_binary("ffprobe")
@@ -260,7 +276,7 @@ def compress_to_target_size(
             f"Skipping: '{input_path}' ({input_mb:.2f} MB) is already <= {target_mb} MB. "
             "Use --force to re-encode anyway."
         )
-        return
+        return None
 
     dest_dir = os.path.dirname(output_abs)
     if dest_dir:
@@ -432,6 +448,7 @@ def compress_to_target_size(
 
     final_mb = os.path.getsize(output_abs) / (1024 * 1024)
     print(f"\nDone! Saved to '{output_abs}' ({final_mb:.2f} MB)")
+    return output_abs
 
 
 def parse_args():

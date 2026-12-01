@@ -1,13 +1,30 @@
 from collections.abc import Callable
 import os
-import subprocess
 import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
 
 from builders.compress_video.compress import NVENC_PRESET_MAP, probe_video, resolve_target_height
 from shared.config_store import DEFAULT_SETTINGS
-from shared.ui_styles import ERR_TEXT, MENU_STYLE, make_card
+from shared.ui_styles import (
+    BORDER_SUBTLE,
+    ENTRY_STYLE,
+    ERR_TEXT,
+    FONT_MICRO,
+    FONT_SECTION,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    INPUT_BG,
+    MENU_STYLE,
+    SMALL_BTN_STYLE,
+    SURFACE_ALT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    make_card,
+)
+
+QUICK_MB_PRESETS = ("8", "25", "50", "100")
 
 
 class CompressVideoPanel(ctk.CTkFrame):
@@ -34,6 +51,7 @@ class CompressVideoPanel(ctk.CTkFrame):
         self._probe_timer: str | None = None
         self._last_probed: str | None = None
         self._capabilities_ready = False
+        self.queued_files: list[str] = []
 
         self._size_mb: float | None = None
         self._duration_s: float | None = None
@@ -66,98 +84,133 @@ class CompressVideoPanel(ctk.CTkFrame):
         return ["Auto"] + [str(n) for n in (2, 4, 6, 8, 12, 16) if n <= cpus]
 
     def _build(self):
-        files_card = make_card(self, padx=18, pady=(0, 8))
+        # 1. Source & Output card (zero outer horizontal margin so it aligns flush with header/footer)
+        files_card = make_card(self, pady=(0, 10))
 
-        in_lbl = ctk.CTkLabel(
-            files_card, text="Input Video", font=ctk.CTkFont(size=12, weight="bold"), text_color="#d0d7e2", anchor="w"
+        in_hdr = ctk.CTkFrame(files_card, fg_color="transparent")
+        in_hdr.pack(fill="x", padx=14, pady=(12, 4))
+        in_lbl = ctk.CTkLabel(in_hdr, text="Source Video", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w")
+        in_lbl.pack(side="left")
+        self.meta_label = ctk.CTkLabel(in_hdr, text="Drop video(s) anywhere or browse", font=FONT_MICRO, text_color=TEXT_MUTED)
+        self.meta_label.pack(side="left", padx=(10, 0))
+
+        self.clear_queue_btn = ctk.CTkButton(
+            in_hdr, text="Clear Batch", width=80, command=self._clear_queue, **SMALL_BTN_STYLE
         )
-        in_lbl.pack(fill="x", padx=14, pady=(10, 4))
 
         in_row = ctk.CTkFrame(files_card, fg_color="transparent")
-        in_row.pack(fill="x", padx=14)
+        in_row.pack(fill="x", padx=14, pady=(0, 10))
         in_entry = ctk.CTkEntry(
-            in_row, textvariable=self.input_var, placeholder_text="Select a video file...", height=32,
-            fg_color="#121417", border_color="#323944"
+            in_row, textvariable=self.input_var, placeholder_text="Select or drop one or more MP4 / MKV / MOV files...",
+            **ENTRY_STYLE,
         )
         in_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        browse_in = ctk.CTkButton(in_row, text="Browse", width=96, height=32, command=self._browse_input)
+        browse_in = ctk.CTkButton(in_row, text="Browse", width=92, height=32, corner_radius=7, command=self._browse_input)
         browse_in.pack(side="right")
-        self._add_tooltip([in_lbl, in_entry, browse_in], "Input video file to compress.")
+        self._add_tooltip([in_lbl, in_entry, browse_in], "Select one or multiple video files to compress.")
 
-        self.meta_label = ctk.CTkLabel(
-            files_card, text="No file selected", font=ctk.CTkFont(size=11), text_color="#7f8b9b", anchor="w"
-        )
-        self.meta_label.pack(fill="x", padx=14, pady=(3, 6))
-
-        out_lbl = ctk.CTkLabel(
-            files_card, text="Output File (defaults to compressed/<name>_compressed.mp4)",
-            font=ctk.CTkFont(size=12, weight="bold"), text_color="#d0d7e2", anchor="w"
-        )
-        out_lbl.pack(fill="x", padx=14, pady=(0, 4))
+        out_hdr = ctk.CTkFrame(files_card, fg_color="transparent")
+        out_hdr.pack(fill="x", padx=14, pady=(0, 4))
+        out_lbl = ctk.CTkLabel(out_hdr, text="Output", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w")
+        out_lbl.pack(side="left")
+        ctk.CTkLabel(
+            out_hdr, text="defaults to compressed/<name>_compressed.mp4", font=FONT_MICRO, text_color=TEXT_MUTED
+        ).pack(side="left", padx=(8, 0))
 
         out_row = ctk.CTkFrame(files_card, fg_color="transparent")
-        out_row.pack(fill="x", padx=14, pady=(0, 12))
+        out_row.pack(fill="x", padx=14, pady=(0, 14))
         self.output_entry = ctk.CTkEntry(
-            out_row, textvariable=self.output_var, placeholder_text="compressed/<name>_compressed.mp4",
-            height=32, fg_color="#121417", border_color="#323944"
+            out_row, textvariable=self.output_var, placeholder_text="Auto-generated output path...", **ENTRY_STYLE
         )
         self.output_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.output_entry.bind("<KeyRelease>", self._on_manual_output)
         browse_out = ctk.CTkButton(
-            out_row, text="Save As", width=96, height=32, fg_color="#2a313c", hover_color="#363f4d",
-            command=self._browse_output
+            out_row, text="Save As", width=92, height=32, corner_radius=7,
+            fg_color=SURFACE_ALT, hover_color="#28313e", border_width=1, border_color=BORDER_SUBTLE,
+            command=self._browse_output,
         )
         browse_out.pack(side="right")
-        self._add_tooltip([out_lbl, self.output_entry, browse_out], "Output MP4 path.")
+        self._add_tooltip([out_lbl, self.output_entry, browse_out], "Output MP4 path (or folder when batching).")
 
-        opts_card = make_card(self, padx=18, pady=(0, 8))
+        # 2. Target Size & Encoding Options card
+        opts_card = make_card(self, pady=(0, 4))
+
         top = ctk.CTkFrame(opts_card, fg_color="transparent")
-        top.pack(fill="x", padx=14, pady=(10, 10))
+        top.pack(fill="x", padx=14, pady=(12, 10))
 
-        t_box = ctk.CTkFrame(top, fg_color="transparent")
-        t_box.pack(side="left")
-        t_lbl = ctk.CTkLabel(t_box, text="Target Size (MB)", font=ctk.CTkFont(size=12, weight="bold"), text_color="#d0d7e2")
-        t_lbl.pack(anchor="w", pady=(0, 3))
-        t_entry = ctk.CTkEntry(
-            t_box, textvariable=self.target_mb_var, width=120, height=32, fg_color="#121417", border_color="#323944"
-        )
-        t_entry.pack(anchor="w")
+        t_lbl = ctk.CTkLabel(top, text="Target Size (MB)", font=FONT_SECTION, text_color=TEXT_PRIMARY)
+        t_lbl.pack(side="left", padx=(0, 10))
+
+        t_entry = ctk.CTkEntry(top, textvariable=self.target_mb_var, width=74, **ENTRY_STYLE)
+        t_entry.pack(side="left", padx=(0, 8))
         self._add_tooltip([t_lbl, t_entry], "Target file size in MB (5% container buffer applied).")
 
-        e_box = ctk.CTkFrame(top, fg_color="transparent")
-        e_box.pack(side="left", padx=(18, 0), anchor="s")
-        e_lbl = ctk.CTkLabel(e_box, text="Estimated Output", font=ctk.CTkFont(size=11, weight="bold"), text_color="#8e99a8")
-        e_lbl.pack(anchor="w")
-        self.estimate_label = ctk.CTkLabel(e_box, text="— MB", font=ctk.CTkFont(size=12, weight="bold"), text_color="#8ab4f8")
-        self.estimate_label.pack(anchor="w")
+        for preset_mb in QUICK_MB_PRESETS:
+            chip = ctk.CTkButton(
+                top,
+                text=f"{preset_mb} MB",
+                width=52,
+                height=30,
+                font=FONT_MICRO,
+                fg_color=SURFACE_ALT,
+                hover_color="#28313e",
+                border_width=1,
+                border_color=BORDER_SUBTLE,
+                corner_radius=7,
+                command=lambda v=preset_mb: self._set_target_preset(v),
+            )
+            chip.pack(side="left", padx=(0, 5))
+            self._add_tooltip(chip, f"Quick-set target size to {preset_mb} MB.")
 
         self.accordion_btn = ctk.CTkButton(
-            top, text="▸  More Options", width=160, height=32, anchor="w",
-            fg_color="#252c36", hover_color="#323b48", command=self._toggle_accordion
+            top,
+            text="▸  Advanced",
+            width=106,
+            height=30,
+            anchor="center",
+            font=FONT_SMALL,
+            fg_color=SURFACE_ALT,
+            hover_color="#28313e",
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=7,
+            command=self._toggle_accordion,
         )
-        self.accordion_btn.pack(side="right", anchor="s")
+        self.accordion_btn.pack(side="right")
 
+        # Clean full-width estimate strip (never floats awkwardly)
+        est_strip = ctk.CTkFrame(opts_card, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=7)
+        est_strip.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkLabel(est_strip, text="Estimated Output:", font=FONT_SMALL_BOLD, text_color=TEXT_SECONDARY).pack(
+            side="left", padx=(10, 6), pady=7
+        )
+        self.estimate_label = ctk.CTkLabel(
+            est_strip, text="Select a video to preview bitrate & resolution", font=FONT_SMALL, text_color=TEXT_MUTED, anchor="w"
+        )
+        self.estimate_label.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=7)
+
+        # Collapsible Advanced section
         self.accordion_body = ctk.CTkFrame(
-            opts_card, fg_color="#15191e", border_width=1, border_color="#262c34", corner_radius=8
+            opts_card, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
         )
         grid = ctk.CTkFrame(self.accordion_body, fg_color="transparent")
         grid.pack(fill="x", padx=10, pady=(10, 4))
         grid.columnconfigure((0, 1, 2), weight=1)
 
-        ctk.CTkLabel(grid, text="Preset", font=ctk.CTkFont(size=12)).grid(row=0, column=0, padx=6, pady=(0, 3), sticky="w")
+        ctk.CTkLabel(grid, text="Preset", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(row=0, column=0, padx=6, pady=(0, 3), sticky="w")
         ctk.CTkOptionMenu(
             grid, values=list(NVENC_PRESET_MAP.keys()), variable=self.preset_var,
             command=lambda _v: self._on_change(), **MENU_STYLE
         ).grid(row=1, column=0, padx=6, pady=(0, 6), sticky="ew")
 
-        ctk.CTkLabel(grid, text="Max Height", font=ctk.CTkFont(size=12)).grid(row=0, column=1, padx=6, pady=(0, 3), sticky="w")
+        ctk.CTkLabel(grid, text="Max Height", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(row=0, column=1, padx=6, pady=(0, 3), sticky="w")
         ctk.CTkOptionMenu(
             grid, values=["Auto", "2160", "1080", "720", "480"], variable=self.max_height_var,
             command=lambda _v: self._on_change(), **MENU_STYLE
         ).grid(row=1, column=1, padx=6, pady=(0, 6), sticky="ew")
 
         cpus = os.cpu_count() or 4
-        ctk.CTkLabel(grid, text=f"CPU Threads (max {cpus})", font=ctk.CTkFont(size=12)).grid(
+        ctk.CTkLabel(grid, text=f"CPU Threads (max {cpus})", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(
             row=0, column=2, padx=6, pady=(0, 3), sticky="w"
         )
         ctk.CTkOptionMenu(
@@ -179,13 +232,60 @@ class CompressVideoPanel(ctk.CTkFrame):
         )
         ctk.CTkCheckBox(toggles, text="Force", variable=self.force_var, command=self._on_change).pack(side="left")
 
+    def _set_target_preset(self, value: str):
+        self.target_mb_var.set(value)
+        self.refresh_estimate()
+
     def _bind_traces(self):
         for v in (
             self.target_mb_var, self.preset_var, self.max_height_var, self.threads_var,
             self.gpu_var, self.hevc_var, self.auto_scale_var, self.force_var, self.output_var,
         ):
             v.trace_add("write", lambda *_a: self._on_change())
+        self.target_mb_var.trace_add("write", lambda *_a: self.refresh_estimate())
+        self.max_height_var.trace_add("write", lambda *_a: self.refresh_estimate())
+        self.auto_scale_var.trace_add("write", lambda *_a: self.refresh_estimate())
+        self.force_var.trace_add("write", lambda *_a: self.refresh_estimate())
         self.input_var.trace_add("write", lambda *_a: self._on_input_changed())
+
+    def load_files(self, paths: list[str], log_selection: bool = True):
+        valid = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
+        if not valid:
+            return
+        if len(valid) == 1:
+            self.queued_files = []
+            self.clear_queue_btn.pack_forget()
+            self.input_var.set(valid[0])
+            if not self._custom_output:
+                self.output_var.set(self.default_output_for(valid[0]))
+            self.probe_current(log_selection=log_selection)
+        else:
+            self.queued_files = valid
+            self.clear_queue_btn.pack(side="right")
+            total_mb = sum(os.path.getsize(p) for p in valid) / (1024 * 1024)
+            self._suppress = True
+            try:
+                self.input_var.set(f"{len(valid)} videos queued ({os.path.basename(valid[0])}, ...)")
+                if not self._custom_output:
+                    self.output_var.set(os.path.abspath(self.last_dir or self.default_dir))
+            finally:
+                self._suppress = False
+            self._size_mb = self._duration_s = self._height = self._has_audio = None
+            self.meta_label.configure(
+                text=f"Batch: {len(valid)} videos • {total_mb:.1f} MB total", text_color="#60a5fa"
+            )
+            self.estimate_label.configure(
+                text=f"{len(valid)} files -> ~{self.target_mb_var.get().strip()} MB each", text_color="#60a5fa"
+            )
+            if log_selection:
+                self._log(f"Queued {len(valid)} videos for batch compression.", "INFO")
+
+    def _clear_queue(self):
+        self.queued_files = []
+        self.clear_queue_btn.pack_forget()
+        self.input_var.set("")
+        if not self._custom_output:
+            self.output_var.set("")
 
     def apply_norm(self, norm: dict):
         self._suppress = True
@@ -202,7 +302,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             self.force_var.set(norm["force"])
             self.last_dir = norm["output_dir"]
             in_path = self.input_var.get().strip()
-            if in_path and not self._custom_output:
+            if in_path and not self.queued_files and not self._custom_output:
                 self.output_var.set(self.default_output_for(in_path))
         finally:
             self._suppress = False
@@ -212,7 +312,12 @@ class CompressVideoPanel(ctk.CTkFrame):
 
     def collect_dict(self) -> dict:
         out_val = self.output_var.get().strip()
-        out_dir = os.path.dirname(os.path.abspath(out_val)) if out_val else self.last_dir
+        if out_val and os.path.isdir(out_val):
+            out_dir = os.path.abspath(out_val)
+        elif out_val:
+            out_dir = os.path.dirname(os.path.abspath(out_val))
+        else:
+            out_dir = self.last_dir
         return {
             "target_mb": self.target_mb_var.get().strip() or DEFAULT_SETTINGS["target_mb"],
             "preset": self.preset_var.get(),
@@ -252,7 +357,7 @@ class CompressVideoPanel(ctk.CTkFrame):
 
         self.sync_codec_options(badges)
         cur = self.input_var.get().strip().strip('"')
-        if cur and os.path.isfile(cur):
+        if cur and not self.queued_files and os.path.isfile(cur):
             self.probe_current(log_selection=False)
 
     def sync_codec_options(self, badges=None):
@@ -285,10 +390,10 @@ class CompressVideoPanel(ctk.CTkFrame):
     def _toggle_accordion(self):
         self._accordion_open = not self._accordion_open
         if self._accordion_open:
-            self.accordion_btn.configure(text="▾  Hide Options")
+            self.accordion_btn.configure(text="▾  Advanced")
             self.accordion_body.pack(fill="x", padx=14, pady=(0, 12))
         else:
-            self.accordion_btn.configure(text="▸  More Options")
+            self.accordion_btn.configure(text="▸  Advanced")
             self.accordion_body.pack_forget()
 
     def default_output_for(self, input_path: str) -> str:
@@ -302,6 +407,8 @@ class CompressVideoPanel(ctk.CTkFrame):
     def _on_input_changed(self):
         if self._suppress:
             return
+        self.queued_files = []
+        self.clear_queue_btn.pack_forget()
         if self._probe_timer:
             try:
                 self.after_cancel(self._probe_timer)
@@ -314,7 +421,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             self._size_mb = self._duration_s = self._height = self._has_audio = None
             self._last_probed = None
             if not raw:
-                self.meta_label.configure(text="No file selected", text_color="#7f8b9b")
+                self.meta_label.configure(text="Drop video(s) anywhere or browse", text_color=TEXT_MUTED)
             self.refresh_estimate()
             return
 
@@ -343,7 +450,7 @@ class CompressVideoPanel(ctk.CTkFrame):
                 dur, audio, h = probe_video(os.path.abspath(path), self.ffprobe_bin)
                 self._duration_s, self._has_audio, self._height = dur, audio, h
                 info = f"{size_mb:.2f} MB  •  {dur:.1f}s  •  {h}p  •  {'Audio' if audio else 'Silent'}"
-                self.meta_label.configure(text=info, text_color="#a8b4c4")
+                self.meta_label.configure(text=info, text_color="#93c5fd")
                 if log_selection:
                     self._log(f"Input: {os.path.basename(path)} ({info})", "INFO")
                 self.refresh_estimate()
@@ -352,21 +459,28 @@ class CompressVideoPanel(ctk.CTkFrame):
                 pass
 
         self._duration_s = self._has_audio = self._height = None
-        self.meta_label.configure(text=f"{size_mb:.2f} MB", text_color="#a8b4c4")
+        self.meta_label.configure(text=f"{size_mb:.2f} MB", text_color="#93c5fd")
         self.refresh_estimate()
 
     def _browse_input(self):
-        path = filedialog.askopenfilename(
-            title="Select Video",
+        paths = filedialog.askopenfilenames(
+            title="Select Video(s)",
             filetypes=[("Video files", "*.mp4 *.mkv *.mov *.avi *.webm"), ("All files", "*.*")],
         )
-        if path:
-            self.input_var.set(path)
-            if not self._custom_output:
-                self.output_var.set(self.default_output_for(path))
-            self.probe_current(log_selection=True)
+        if paths:
+            self.load_files(list(paths), log_selection=True)
 
     def _browse_output(self):
+        if self.queued_files:
+            folder = filedialog.askdirectory(title="Select Output Folder", initialdir=self.last_dir)
+            if folder:
+                self.output_var.set(folder)
+                self.last_dir = os.path.abspath(folder)
+                self._custom_output = True
+                self._on_immediate_save()
+                self._log(f"Batch output folder: {folder}", "INFO")
+            return
+
         cur = self.output_var.get().strip()
         in_p = self.input_var.get().strip()
         if cur:
@@ -393,20 +507,28 @@ class CompressVideoPanel(ctk.CTkFrame):
     def refresh_estimate(self):
         if not hasattr(self, "estimate_label"):
             return
+        if self.queued_files:
+            self.estimate_label.configure(
+                text=f"{len(self.queued_files)} files -> ~{self.target_mb_var.get().strip()} MB each",
+                text_color="#60a5fa",
+            )
+            return
         if not self._duration_s or self._duration_s <= 0:
-            self.estimate_label.configure(text="— MB", text_color="#8e99a8")
+            self.estimate_label.configure(
+                text="Select a video to preview bitrate & resolution", text_color=TEXT_MUTED
+            )
             return
         try:
             target_mb = float(self.target_mb_var.get().strip())
             if target_mb <= 0:
                 raise ValueError
         except ValueError:
-            self.estimate_label.configure(text="Invalid MB", text_color=ERR_TEXT)
+            self.estimate_label.configure(text="Invalid MB value", text_color=ERR_TEXT)
             return
 
         if self._size_mb is not None and not self.force_var.get() and self._size_mb <= target_mb:
             self.estimate_label.configure(
-                text=f"~{self._size_mb:.2f} MB (skip; already <= {target_mb:g} MB)", text_color="#8e99a8"
+                text=f"~{self._size_mb:.2f} MB (will skip; already <= {target_mb:g} MB)", text_color=TEXT_SECONDARY
             )
             return
 
@@ -415,17 +537,17 @@ class CompressVideoPanel(ctk.CTkFrame):
         a_kbps = 0 if not has_a else (128 if total_kbps > 256 else 64)
         v_kbps = int(total_kbps - a_kbps)
         if v_kbps < 50:
-            self.estimate_label.configure(text=f"Too small ({v_kbps}k video)", text_color=ERR_TEXT)
+            self.estimate_label.configure(text=f"Target too small ({v_kbps}k video bitrate)", text_color=ERR_TEXT)
             return
 
         res_s = ""
         if self._height is not None:
             max_h = None if self.max_height_var.get() == "Auto" else int(self.max_height_var.get())
             eff_h = resolve_target_height(self._height, v_kbps, self.hevc_var.get(), max_h, self.auto_scale_var.get())
-            res_s = f" • {self._height}p->{eff_h}p" if eff_h < self._height else f" • {eff_h}p"
+            res_s = f"  •  {self._height}p → {eff_h}p" if eff_h < self._height else f"  •  {eff_h}p"
 
         self.estimate_label.configure(
-            text=f"~{target_mb:.1f} MB ({v_kbps}k v / {a_kbps}k a{res_s})", text_color="#8ab4f8"
+            text=f"~{target_mb:.1f} MB  •  {v_kbps}k video / {a_kbps}k audio{res_s}", text_color="#60a5fa"
         )
 
     def cancel_timers(self):
@@ -436,12 +558,17 @@ class CompressVideoPanel(ctk.CTkFrame):
                 pass
             self._probe_timer = None
 
-    def get_job_params(self) -> tuple[str, float, str | None, int | None, int | None] | None:
+    def get_job_params(self) -> tuple[list[str], float, str | None, int | None, int | None] | None:
         from tkinter import messagebox
 
-        in_p = self.input_var.get().strip().strip('"')
-        if not in_p or not os.path.isfile(in_p):
-            messagebox.showerror("Invalid Input", "Select a valid input video file.")
+        if self.queued_files:
+            inputs = [p for p in self.queued_files if os.path.isfile(p)]
+        else:
+            in_p = self.input_var.get().strip().strip('"')
+            inputs = [in_p] if (in_p and os.path.isfile(in_p)) else []
+
+        if not inputs:
+            messagebox.showerror("Invalid Input", "Select one or more valid input video files.")
             return None
         try:
             mb = float(self.target_mb_var.get().strip())
@@ -452,7 +579,17 @@ class CompressVideoPanel(ctk.CTkFrame):
             return None
 
         out_p = self.output_var.get().strip() or None
-        self.last_dir = os.path.dirname(os.path.abspath(out_p)) if out_p else self.default_dir
+        if len(inputs) > 1:
+            if out_p and os.path.isdir(out_p):
+                self.last_dir = os.path.abspath(out_p)
+            elif out_p:
+                self.last_dir = os.path.dirname(os.path.abspath(out_p))
+            else:
+                self.last_dir = self.default_dir
+            out_p = None
+        else:
+            self.last_dir = os.path.dirname(os.path.abspath(out_p)) if out_p else self.default_dir
+
         max_h = None if self.max_height_var.get() == "Auto" else int(self.max_height_var.get())
         threads = None if self.threads_var.get() == "Auto" else int(self.threads_var.get())
-        return in_p, mb, out_p, max_h, threads
+        return inputs, mb, out_p, max_h, threads

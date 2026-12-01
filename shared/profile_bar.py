@@ -4,10 +4,22 @@ from tkinter import messagebox, simpledialog
 import customtkinter as ctk
 
 from shared.config_store import normalize_settings
-from shared.ui_styles import SMALL_BTN_STYLE, make_card
+from shared.ui_styles import (
+    BORDER_SUBTLE,
+    FONT_MICRO,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    GHOST_BTN_STYLE,
+    SURFACE_ALT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+)
 
 
 class ProfileBar(ctk.CTkFrame):
+    """Low-profile inline toolbar for switching and managing saved presets."""
+
     def __init__(
         self,
         parent,
@@ -33,66 +45,64 @@ class ProfileBar(ctk.CTkFrame):
         self.update_state()
 
     def _build(self):
-        card = make_card(self, padx=18, pady=(0, 8))
-        row = ctk.CTkFrame(card, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=8)
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x")
 
-        lbl = ctk.CTkLabel(
-            row,
-            text="Profile:",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color="#d0d7e2",
-        )
+        lbl = ctk.CTkLabel(row, text="Preset", font=FONT_SMALL_BOLD, text_color=TEXT_SECONDARY)
         lbl.pack(side="left", padx=(0, 8))
 
         self.menu = ctk.CTkOptionMenu(
             row,
             values=list(self._config_data["profiles"].keys()),
             variable=self.profile_var,
-            width=130,
-            height=28,
-            fg_color="#252c36",
-            button_color="#323b48",
-            button_hover_color="#3e4959",
+            width=124,
+            height=26,
+            font=FONT_SMALL,
+            fg_color=SURFACE_ALT,
+            button_color="#27303d",
+            button_hover_color="#333f50",
+            text_color=TEXT_PRIMARY,
+            corner_radius=6,
             command=self._on_select,
         )
         self.menu.pack(side="left", padx=(0, 8))
 
         self.state_label = ctk.CTkLabel(
-            row, text="", width=74, anchor="w", font=ctk.CTkFont(size=11), text_color="#81c995"
+            row, text="", width=68, anchor="w", font=FONT_MICRO, text_color="#56d364"
         )
-        self.state_label.pack(side="left", padx=(0, 6))
+        self.state_label.pack(side="left", padx=(0, 4))
 
-        save_btn = ctk.CTkButton(row, text="Save", width=52, command=self._save, **SMALL_BTN_STYLE)
-        save_btn.pack(side="left", padx=(0, 4))
+        sep = ctk.CTkFrame(row, width=1, height=16, fg_color=BORDER_SUBTLE)
+        sep.pack(side="left", padx=(2, 6))
 
-        new_btn = ctk.CTkButton(row, text="New", width=48, command=self._save_new, **SMALL_BTN_STYLE)
-        new_btn.pack(side="left", padx=(0, 4))
+        save_btn = ctk.CTkButton(row, text="Save", width=44, command=self._save, **GHOST_BTN_STYLE)
+        save_btn.pack(side="left", padx=(0, 2))
 
-        dup_btn = ctk.CTkButton(
-            row, text="Duplicate", width=68, command=self._duplicate, **SMALL_BTN_STYLE
-        )
-        dup_btn.pack(side="left", padx=(0, 4))
+        new_btn = ctk.CTkButton(row, text="New", width=42, command=self._save_new, **GHOST_BTN_STYLE)
+        new_btn.pack(side="left", padx=(0, 2))
 
-        ren_btn = ctk.CTkButton(
-            row, text="Rename", width=60, command=self._rename, **SMALL_BTN_STYLE
-        )
-        ren_btn.pack(side="left", padx=(0, 4))
+        dup_btn = ctk.CTkButton(row, text="Duplicate", width=62, command=self._duplicate, **GHOST_BTN_STYLE)
+        dup_btn.pack(side="left", padx=(0, 2))
+
+        ren_btn = ctk.CTkButton(row, text="Rename", width=56, command=self._rename, **GHOST_BTN_STYLE)
+        ren_btn.pack(side="left", padx=(0, 2))
 
         del_btn = ctk.CTkButton(
             row,
             text="Delete",
-            width=56,
-            height=28,
-            font=ctk.CTkFont(size=11),
-            fg_color="#4a2329",
-            hover_color="#662e37",
+            width=50,
+            height=26,
+            font=FONT_MICRO,
+            fg_color="transparent",
+            hover_color="#3b1d22",
+            text_color="#f87171",
+            corner_radius=6,
             command=self._delete,
         )
         del_btn.pack(side="left")
 
         self.autosave_label = ctk.CTkLabel(
-            row, text="Auto-save on", font=ctk.CTkFont(size=11), text_color="#8e99a8"
+            row, text="Auto-save", font=FONT_MICRO, text_color=TEXT_MUTED
         )
         self.autosave_label.pack(side="right")
 
@@ -125,9 +135,9 @@ class ProfileBar(ctk.CTkFrame):
             self.state_label.configure(text="")
             return
         if normalize_settings(self._get_settings()) == normalize_settings(saved):
-            self.state_label.configure(text="Saved", text_color="#81c995")
+            self.state_label.configure(text="Saved", text_color="#56d364")
         else:
-            self.state_label.configure(text="● Modified", text_color="#fdd663")
+            self.state_label.configure(text="● Modified", text_color="#fbbf24")
 
     def _ask_name(self, title: str, initial: str = "") -> str | None:
         raw = simpledialog.askstring(title, "Profile name:", initialvalue=initial, parent=self)

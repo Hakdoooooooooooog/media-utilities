@@ -5,7 +5,23 @@ from tkinter import filedialog
 import customtkinter as ctk
 
 from builders.pdf_tools.pdf_ops import PDF_MODES, build_pdf_output_path, parse_page_ranges
-from shared.ui_styles import FONT_MICRO, FONT_SECTION, FONT_SMALL, MENU_STYLE, SMALL_BTN_STYLE, make_card
+from shared.quick_io import IMAGE_EXTS, PDF_EXTS
+from shared.ui_styles import (
+    BORDER_SUBTLE,
+    DEFAULT_ACCENT,
+    DEFAULT_ACCENT_HOVER,
+    ENTRY_STYLE,
+    FONT_MICRO,
+    FONT_SECTION,
+    FONT_SMALL,
+    INPUT_BG,
+    SMALL_BTN_STYLE,
+    SURFACE_ALT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    make_card,
+)
 
 
 class PdfToolsPanel(ctk.CTkFrame):
@@ -40,82 +56,59 @@ class PdfToolsPanel(ctk.CTkFrame):
         self.sync_mode_ui()
 
     def _build(self):
-        # 1. Operation & Page Range Card
-        opts_card = make_card(self, padx=18, pady=(0, 8))
+        # 1. Segmented Operation & Page Range Card
+        opts_card = make_card(self, pady=(0, 10))
         top = ctk.CTkFrame(opts_card, fg_color="transparent")
         top.pack(fill="x", padx=14, pady=10)
 
-        mode_box = ctk.CTkFrame(top, fg_color="transparent")
-        mode_box.pack(side="left", fill="x", expand=True)
-
-        mode_lbl = ctk.CTkLabel(
-            mode_box, text="Operation", font=FONT_SECTION, text_color="#d0d7e2", anchor="w"
-        )
-        mode_lbl.pack(anchor="w", pady=(0, 4))
-
-        mode_menu = ctk.CTkOptionMenu(
-            mode_box,
+        self.mode_seg = ctk.CTkSegmentedButton(
+            top,
             values=PDF_MODES,
             variable=self.mode_var,
             command=self._on_mode_changed,
-            width=220,
-            **MENU_STYLE,
+            height=30,
+            font=FONT_SMALL,
+            fg_color=INPUT_BG,
+            unselected_color=INPUT_BG,
+            unselected_hover_color=SURFACE_ALT,
+            selected_color=DEFAULT_ACCENT,
+            selected_hover_color=DEFAULT_ACCENT_HOVER,
+            text_color=TEXT_PRIMARY,
+            corner_radius=7,
         )
-        mode_menu.pack(anchor="w")
+        self.mode_seg.pack(side="left")
         self._add_tooltip(
-            [mode_lbl, mode_menu],
+            self.mode_seg,
             "Combine multiple PDFs, extract specific pages, or build a PDF from images.",
         )
 
         self.range_box = ctk.CTkFrame(top, fg_color="transparent")
-        range_lbl = ctk.CTkLabel(
-            self.range_box,
-            text="Pages to Extract",
-            font=FONT_SECTION,
-            text_color="#d0d7e2",
-            anchor="w",
-        )
-        range_lbl.pack(anchor="w", pady=(0, 4))
-
+        ctk.CTkLabel(
+            self.range_box, text="Pages:", font=FONT_SMALL, text_color=TEXT_SECONDARY
+        ).pack(side="left", padx=(0, 6))
         self.range_entry = ctk.CTkEntry(
-            self.range_box,
-            textvariable=self.ranges_var,
-            placeholder_text="e.g. 1-3, 5, 8-10",
-            width=210,
-            height=30,
-            fg_color="#121417",
-            border_color="#323944",
+            self.range_box, textvariable=self.ranges_var, placeholder_text="1-3, 5, 8-10",
+            width=155, **ENTRY_STYLE,
         )
-        self.range_entry.pack(anchor="w")
-        self._add_tooltip(
-            [range_lbl, self.range_entry],
-            "1-based page numbers or ranges separated by commas.",
-        )
+        self.range_entry.pack(side="left")
+        self._add_tooltip(self.range_entry, "1-based page numbers or ranges separated by commas.")
 
         # 2. Queue & Output Card
-        files_card = make_card(self, padx=18, pady=(0, 8))
+        files_card = make_card(self, pady=(0, 4))
 
         hdr = ctk.CTkFrame(files_card, fg_color="transparent")
-        hdr.pack(fill="x", padx=14, pady=(10, 6))
+        hdr.pack(fill="x", padx=14, pady=(12, 6))
 
         title_wrap = ctk.CTkFrame(hdr, fg_color="transparent")
         title_wrap.pack(side="left")
 
         self.list_lbl = ctk.CTkLabel(
-            title_wrap,
-            text="Input PDFs",
-            font=FONT_SECTION,
-            text_color="#d0d7e2",
-            anchor="w",
+            title_wrap, text="Input PDFs", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w"
         )
         self.list_lbl.pack(side="left")
 
         self.count_lbl = ctk.CTkLabel(
-            title_wrap,
-            text="  •  0 files",
-            font=FONT_SMALL,
-            text_color="#8e99a8",
-            anchor="w",
+            title_wrap, text="  •  0 files", font=FONT_SMALL, text_color=TEXT_MUTED, anchor="w"
         )
         self.count_lbl.pack(side="left")
 
@@ -123,63 +116,46 @@ class PdfToolsPanel(ctk.CTkFrame):
         btn_row.pack(side="right")
 
         self.add_btn = ctk.CTkButton(
-            btn_row,
-            text="+ Add PDFs",
-            width=96,
-            height=28,
-            font=FONT_SMALL,
+            btn_row, text="+ Add PDFs", width=94, height=28, font=FONT_SMALL, corner_radius=7,
             command=self._browse_inputs,
         )
         self.add_btn.pack(side="left", padx=(0, 6))
 
         self.remove_btn = ctk.CTkButton(
-            btn_row,
-            text="Remove",
-            width=66,
-            command=self._remove_selected,
-            **SMALL_BTN_STYLE,
+            btn_row, text="Remove", width=66, command=self._remove_selected, **SMALL_BTN_STYLE
         )
         self.remove_btn.pack(side="left", padx=(0, 4))
+        self._add_tooltip(self.remove_btn, "Remove selected item (Delete).")
 
         self.up_btn = ctk.CTkButton(
-            btn_row, text="↑", width=34, command=lambda: self._move(-1), **SMALL_BTN_STYLE
+            btn_row, text="↑", width=32, command=lambda: self._move(-1), **SMALL_BTN_STYLE
         )
         self.up_btn.pack(side="left", padx=(0, 4))
-        self._add_tooltip(self.up_btn, "Move selected item up")
+        self._add_tooltip(self.up_btn, "Move selected item up (Alt+Up).")
 
         self.down_btn = ctk.CTkButton(
-            btn_row, text="↓", width=34, command=lambda: self._move(1), **SMALL_BTN_STYLE
+            btn_row, text="↓", width=32, command=lambda: self._move(1), **SMALL_BTN_STYLE
         )
         self.down_btn.pack(side="left", padx=(0, 6))
-        self._add_tooltip(self.down_btn, "Move selected item down")
+        self._add_tooltip(self.down_btn, "Move selected item down (Alt+Down).")
 
         self.clear_btn = ctk.CTkButton(
-            btn_row,
-            text="Clear",
-            width=56,
-            height=28,
-            font=FONT_SMALL,
-            fg_color="#4a2329",
-            hover_color="#662e37",
-            command=self._clear,
+            btn_row, text="Clear", width=54, height=28, font=FONT_SMALL, corner_radius=7,
+            fg_color="#3b1d22", hover_color="#58262e", text_color="#fca5a5", command=self._clear,
         )
         self.clear_btn.pack(side="left")
 
         list_wrap = ctk.CTkFrame(
-            files_card,
-            fg_color="#121417",
-            border_width=1,
-            border_color="#323944",
-            corner_radius=8,
+            files_card, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
         )
         list_wrap.pack(fill="x", padx=14, pady=(0, 4))
 
         self.listbox = tk.Listbox(
             list_wrap,
             height=4,
-            bg="#121417",
-            fg="#cfd7e3",
-            selectbackground="#1f6aa5",
+            bg=INPUT_BG,
+            fg="#cbd5e1",
+            selectbackground=DEFAULT_ACCENT,
             selectforeground="#ffffff",
             activestyle="none",
             borderwidth=0,
@@ -188,53 +164,46 @@ class PdfToolsPanel(ctk.CTkFrame):
         )
         self.listbox.pack(fill="x", padx=8, pady=6)
         self.listbox.bind("<<ListboxSelect>>", lambda _e: self._on_selection_changed())
+        self.listbox.bind("<Delete>", lambda _e: self._remove_selected())
+        self.listbox.bind("<BackSpace>", lambda _e: self._remove_selected())
+        self.listbox.bind("<Alt-Up>", lambda _e: self._move(-1))
+        self.listbox.bind("<Alt-Down>", lambda _e: self._move(1))
 
         self.detail_label = ctk.CTkLabel(
             files_card,
-            text="No files queued yet. Click '+ Add PDFs' to get started.",
+            text="Drop files anywhere, paste with Ctrl+V, or click '+ Add PDFs'.",
             font=FONT_MICRO,
-            text_color="#8e99a8",
+            text_color=TEXT_MUTED,
             anchor="w",
             justify="left",
-            wraplength=700,
+            wraplength=680,
         )
-        self.detail_label.pack(fill="x", padx=14, pady=(0, 8))
+        self.detail_label.pack(fill="x", padx=14, pady=(0, 10))
 
-        out_lbl = ctk.CTkLabel(
-            files_card,
-            text="Output PDF",
-            font=FONT_SECTION,
-            text_color="#d0d7e2",
-            anchor="w",
+        out_hdr = ctk.CTkFrame(files_card, fg_color="transparent")
+        out_hdr.pack(fill="x", padx=14, pady=(0, 4))
+        ctk.CTkLabel(out_hdr, text="Output PDF", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w").pack(side="left")
+        ctk.CTkLabel(out_hdr, text="defaults to pdf_out/<name>.pdf", font=FONT_MICRO, text_color=TEXT_MUTED).pack(
+            side="left", padx=(8, 0)
         )
-        out_lbl.pack(fill="x", padx=14, pady=(0, 4))
 
         out_row = ctk.CTkFrame(files_card, fg_color="transparent")
-        out_row.pack(fill="x", padx=14, pady=(0, 8))
+        out_row.pack(fill="x", padx=14, pady=(0, 10))
 
         out_entry = ctk.CTkEntry(
-            out_row,
-            textvariable=self.output_var,
-            placeholder_text="Defaults to pdf_out/<name>.pdf",
-            height=32,
-            fg_color="#121417",
-            border_color="#323944",
+            out_row, textvariable=self.output_var, placeholder_text="Auto-generated output path...", **ENTRY_STYLE
         )
         out_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         out_entry.bind("<KeyRelease>", self._on_manual_output)
 
         ctk.CTkButton(
-            out_row,
-            text="Save As",
-            width=96,
-            height=32,
-            fg_color="#2a313c",
-            hover_color="#363f4d",
+            out_row, text="Save As", width=92, height=32, corner_radius=7,
+            fg_color=SURFACE_ALT, hover_color="#28313e", border_width=1, border_color=BORDER_SUBTLE,
             command=self._browse_output,
         ).pack(side="right")
 
         bot = ctk.CTkFrame(files_card, fg_color="transparent")
-        bot.pack(fill="x", padx=14, pady=(0, 10))
+        bot.pack(fill="x", padx=14, pady=(0, 12))
         chk = ctk.CTkCheckBox(
             bot, text="Overwrite existing file", variable=self.force_var, command=self._on_change
         )
@@ -245,6 +214,45 @@ class PdfToolsPanel(ctk.CTkFrame):
         for v in (self.mode_var, self.ranges_var, self.force_var, self.output_var):
             v.trace_add("write", lambda *_a: self._on_change())
         self.ranges_var.trace_add("write", lambda *_a: self.refresh_details())
+
+    def load_files(self, paths: list[str], log_selection: bool = True):
+        valid = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
+        if not valid:
+            return
+        pdfs = [p for p in valid if os.path.splitext(p)[1].lower() in PDF_EXTS]
+        imgs = [p for p in valid if os.path.splitext(p)[1].lower() in IMAGE_EXTS]
+
+        if imgs and not pdfs:
+            if self.mode_var.get() != "Images to PDF":
+                self.files.clear()
+                self.mode_var.set("Images to PDF")
+                self.sync_mode_ui()
+            self.files.extend(imgs)
+            self._refresh_list(len(self.files) - len(imgs))
+            if log_selection:
+                self._log(f"Added {len(imgs)} image(s) to PDF queue.", "INFO")
+        elif pdfs:
+            if self.mode_var.get() == "Images to PDF":
+                self.files.clear()
+                self.mode_var.set("Merge PDFs" if len(pdfs) > 1 else "Split / Extract Pages")
+                self.sync_mode_ui()
+            if self.mode_var.get() == "Split / Extract Pages":
+                if len(pdfs) > 1:
+                    self.mode_var.set("Merge PDFs")
+                    self.sync_mode_ui()
+                    self.files.extend(pdfs)
+                    self._refresh_list(len(self.files) - len(pdfs))
+                else:
+                    self.files = [pdfs[0]]
+                    self._refresh_list(0)
+            else:
+                self.files.extend(pdfs)
+                self._refresh_list(len(self.files) - len(pdfs))
+            if log_selection:
+                self._log(f"Added {len(pdfs)} PDF(s) to queue.", "INFO")
+
+        if self.files and not self._custom_output:
+            self.output_var.set(self.default_output_for(self.files))
 
     def apply_norm(self, norm: dict):
         self._suppress = True
@@ -291,7 +299,7 @@ class PdfToolsPanel(ctk.CTkFrame):
     def sync_mode_ui(self):
         mode = self.mode_var.get()
         if mode == "Split / Extract Pages":
-            self.range_box.pack(side="right", padx=(16, 0))
+            self.range_box.pack(side="right")
             self.list_lbl.configure(text="Source PDF")
             self.add_btn.configure(text="Select PDF")
         elif mode == "Images to PDF":
@@ -319,11 +327,11 @@ class PdfToolsPanel(ctk.CTkFrame):
 
         if not count:
             hint = (
-                "Select a PDF to choose page ranges."
+                "Drop a PDF or click 'Select PDF' to choose page ranges."
                 if self.mode_var.get() == "Split / Extract Pages"
-                else "No files queued yet. Use the add button above to select files."
+                else "Drop files anywhere, paste with Ctrl+V, or use the add button above."
             )
-            self.detail_label.configure(text=hint, text_color="#8e99a8")
+            self.detail_label.configure(text=hint, text_color=TEXT_MUTED)
             self._sync_action_buttons()
             return
 
@@ -346,7 +354,7 @@ class PdfToolsPanel(ctk.CTkFrame):
                         summary += f"  •  Extracting {len(picked)} page(s)"
                     except ValueError as err:
                         summary += f"  •  {err}"
-                self.detail_label.configure(text=summary, text_color="#a8b4c4")
+                self.detail_label.configure(text=summary, text_color=TEXT_SECONDARY)
                 self._sync_action_buttons()
                 return
             except Exception:
@@ -356,11 +364,11 @@ class PdfToolsPanel(ctk.CTkFrame):
             size_kb = os.path.getsize(target) / 1024
             self.detail_label.configure(
                 text=f"Selected #{idx + 1}: {os.path.basename(target)}  •  {size_kb:.1f} KB",
-                text_color="#a8b4c4",
+                text_color=TEXT_SECONDARY,
             )
         else:
             self.detail_label.configure(
-                text=f"Selected #{idx + 1}: {os.path.basename(target)}", text_color="#a8b4c4"
+                text=f"Selected #{idx + 1}: {os.path.basename(target)}", text_color=TEXT_SECONDARY
             )
         self._sync_action_buttons()
 

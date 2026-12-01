@@ -1,10 +1,17 @@
 import json
 import os
+import sys
 
 from builders.compress_video.compress import NVENC_PRESET_MAP
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+TOOLS_DIR = os.path.join(BASE_DIR, "tools")
+FFMPEG_DIR = os.path.join(TOOLS_DIR, "ffmpeg")
 
 DEFAULT_SETTINGS: dict = {
     "tool": "Compress Video",
