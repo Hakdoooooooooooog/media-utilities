@@ -2,7 +2,7 @@
 
 A fast, offline-first desktop utility suite built with Python and CustomTkinter for target-size video compression (`MP4`, `MKV`, `MOV`, `WEBM`), local image background removal, and PDF/DOCX document operations.
 
-![Thumbnail](assets/Thumbnail_MediaUtilities.jpg)
+![Thumbnail](assets/Thumbnail_MediaUtilities.webp)
 
 [Download Latest Portable Windows Build (.exe)](https://github.com/Hakdoooooooooooog/media-utilities/releases/latest)
 
