@@ -10,6 +10,7 @@ from builders.bg_remove.remover import (
     _MODEL_SPECS,
     MAX_MATTING_PIXELS,
     MAX_SESSION_CACHE,
+    _bounded_ichol,
     _cache_put,
     _predict_cutout_alpha_matting,
     _predict_cutout_fast,
@@ -99,22 +100,18 @@ def test_predict_cutout_fast_applies_sigmoid_when_configured(monkeypatch) -> Non
 
 
 def test_alpha_matting_downscales_oversized_image_and_preserves_full_res(monkeypatch) -> None:
-    import types
-
     seen_sizes: list[tuple[int, int]] = []
 
-    def _fake_remove(img, **_kwargs):
-        seen_sizes.append(img.size)
-        out = Image.new("RGBA", img.size, (10, 20, 30, 180))
-        return out
-
-    fake_rembg = types.SimpleNamespace(
-        new_session=lambda _model: object(),
-        remove=_fake_remove,
+    monkeypatch.setattr(
+        "builders.bg_remove.remover._predict_mask_from_oriented",
+        lambda oriented, *_a, **_kw: Image.new("L", oriented.size, 200),
     )
-    monkeypatch.setitem(__import__("sys").modules, "rembg", fake_rembg)
-    monkeypatch.setattr("builders.bg_remove.remover._resolve_model_path", lambda *_a, **_kw: "fake.onnx")
-    monkeypatch.setattr("builders.bg_remove.remover._REMBG_SESSION_CACHE", OrderedDict())
+
+    def _fake_matting(work_rgba, _work_mask, _erode_size):
+        seen_sizes.append(work_rgba.size)
+        return Image.new("RGBA", work_rgba.size, (10, 20, 30, 180))
+
+    monkeypatch.setattr("builders.bg_remove.remover._run_pymatting_alpha", _fake_matting)
 
     src = Image.new("RGB", (3000, 3000), (120, 140, 160))
     try:
@@ -131,31 +128,59 @@ def test_alpha_matting_downscales_oversized_image_and_preserves_full_res(monkeyp
         src.close()
 
 
-def test_alpha_matting_memory_error_falls_back_cleanly(monkeypatch) -> None:
-    import types
+def test_alpha_matting_memory_error_falls_back_without_re_running_onnx(monkeypatch) -> None:
+    mask_calls = 0
 
-    def _oom_remove(_img, **_kwargs):
-        raise MemoryError("Unable to allocate 1.52 GiB")
+    def _fake_mask(oriented, *_a, **_kw):
+        nonlocal mask_calls
+        mask_calls += 1
+        return Image.new("L", oriented.size, 222)
 
-    fake_rembg = types.SimpleNamespace(
-        new_session=lambda _model: object(),
-        remove=_oom_remove,
-    )
-    monkeypatch.setitem(__import__("sys").modules, "rembg", fake_rembg)
-    monkeypatch.setattr("builders.bg_remove.remover._resolve_model_path", lambda *_a, **_kw: "fake.onnx")
-    monkeypatch.setattr("builders.bg_remove.remover._REMBG_SESSION_CACHE", OrderedDict())
-    monkeypatch.setattr(
-        "builders.bg_remove.remover._predict_cutout_fast",
-        lambda src, *_a, **_kw: Image.new("RGBA", src.size, (1, 2, 3, 255)),
-    )
+    def _oom_matting(_work_rgba, _work_mask, _erode_size):
+        raise MemoryError("Unable to allocate array")
+
+    monkeypatch.setattr("builders.bg_remove.remover._predict_mask_from_oriented", _fake_mask)
+    monkeypatch.setattr("builders.bg_remove.remover._run_pymatting_alpha", _oom_matting)
 
     src = Image.new("RGB", (64, 64), (10, 20, 30))
     try:
-        cutout = _predict_cutout_alpha_matting(src, "u2netp")
+        cutout = _predict_cutout_alpha_matting(src, "birefnet-general-lite")
         try:
+            assert mask_calls == 1
             assert cutout.size == (64, 64)
             assert cutout.mode == "RGBA"
+            assert cutout.getpixel((0, 0))[3] == 222
         finally:
             cutout.close()
     finally:
         src.close()
+
+
+def test_bounded_ichol_caps_max_nnz_and_falls_back_to_jacobi(monkeypatch) -> None:
+    import types
+
+    recorded_nnz: list[int] = []
+
+    class _FakeMatrix:
+        nnz = 100
+
+    def _fake_ichol(_matrix, *, max_nnz: int):
+        recorded_nnz.append(max_nnz)
+        raise MemoryError("simulated OOM")
+
+    sentinel = object()
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "pymatting.preconditioner.ichol",
+        types.SimpleNamespace(ichol=_fake_ichol),
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "pymatting.preconditioner.jacobi",
+        types.SimpleNamespace(jacobi=lambda _m: sentinel),
+    )
+
+    result = _bounded_ichol(_FakeMatrix())
+    assert recorded_nnz == [500_000]
+    assert recorded_nnz[0] <= 20_000_000
+    assert result is sentinel

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import contextlib
-import io
+import gc
 import math
 import os
 import tempfile
@@ -25,8 +25,8 @@ SUPPORTED_IMAGE_EXTS = set(IMAGE_EXTS)
 MODEL_CACHE_DIR = APP_PATHS.model_cache_dir
 NUMBA_CACHE_DIR = APP_PATHS.numba_cache_dir
 MAX_MODEL_BYTES = 250 * 1024 * 1024
-MAX_SESSION_CACHE = 2
-MAX_MATTING_PIXELS = 2_000_000
+MAX_SESSION_CACHE = 1
+MAX_MATTING_PIXELS = 1_500_000
 
 _MODEL_SPECS: dict[str, dict[str, Any]] = {
     "u2netp": {
@@ -66,7 +66,6 @@ _MODEL_SPECS: dict[str, dict[str, Any]] = {
 
 _CACHE_LOCK = threading.Lock()
 _ORT_SESSION_CACHE: OrderedDict[str, Any] = OrderedDict()
-_REMBG_SESSION_CACHE: OrderedDict[str, Any] = OrderedDict()
 
 
 def _check_cancelled(cancel_event: threading.Event | None) -> None:
@@ -77,8 +76,12 @@ def _check_cancelled(cancel_event: threading.Event | None) -> None:
 def _cache_put(cache: OrderedDict[str, Any], key: str, value: Any) -> None:
     cache[key] = value
     cache.move_to_end(key)
+    evicted = False
     while len(cache) > MAX_SESSION_CACHE:
         cache.popitem(last=False)
+        evicted = True
+    if evicted:
+        gc.collect()
 
 
 def _resolve_model_path(
@@ -148,6 +151,10 @@ def _get_ort_session(
 
     sess_opts = ort.SessionOptions()
     sess_opts.log_severity_level = 3
+    # Prevent ONNX Runtime BFCArena from holding gigabytes of virtual commit between runs.
+    sess_opts.enable_cpu_mem_arena = False
+    sess_opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 4))
+    sess_opts.inter_op_num_threads = 1
     providers = ["CPUExecutionProvider"]
     session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=providers)
     with _CACHE_LOCK:
@@ -155,15 +162,16 @@ def _get_ort_session(
     return session
 
 
-def _predict_cutout_fast(
-    src_img: Image.Image,
+def _predict_mask_from_oriented(
+    oriented: Image.Image,
     model_name: str,
     progress_callback: Callable[[str, float], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Image.Image:
-    """Fast direct ONNX inference (typically <1.5s cold start, no numba/pymatting JIT)."""
+    """Runs single-session ONNX inference and returns an L-mode alpha mask at oriented.size."""
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
     import numpy as np
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     session = _get_ort_session(model_name, progress_callback, cancel_event=cancel_event)
     _check_cancelled(cancel_event)
@@ -172,22 +180,34 @@ def _predict_cutout_fast(
     if progress_callback is not None:
         progress_callback("Removing background...", 0.65)
 
-    oriented = ImageOps.exif_transpose(src_img)
-    rgba_src = oriented.convert("RGBA")
     rgb = oriented.convert("RGB").resize(spec["size"], Image.Resampling.LANCZOS)
+    try:
+        arr = np.asarray(rgb, dtype=np.float32)
+        max_val = float(np.max(arr))
+        if max_val > 0.0:
+            arr /= max_val
 
-    arr = np.asarray(rgb, dtype=np.float32)
-    max_val = float(np.max(arr))
-    if max_val > 0.0:
-        arr /= max_val
-
-    mean = np.array(spec["mean"], dtype=np.float32)
-    std = np.array(spec["std"], dtype=np.float32)
-    arr = (arr - mean) / std
-    inp = arr.transpose((2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
+        mean = np.array(spec["mean"], dtype=np.float32)
+        std = np.array(spec["std"], dtype=np.float32)
+        arr = (arr - mean) / std
+        inp = arr.transpose((2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
+    finally:
+        rgb.close()
 
     input_name = session.get_inputs()[0].name
-    ort_outs = session.run(None, {input_name: inp})
+    try:
+        ort_outs = session.run(None, {input_name: inp})
+    except Exception as exc:
+        msg = str(exc)
+        if "AllocateRawInternal" in msg or "Failed to allocate memory" in msg or isinstance(exc, MemoryError):
+            with _CACHE_LOCK:
+                _ORT_SESSION_CACHE.clear()
+            gc.collect()
+            raise MemoryError(
+                f"Not enough free memory to run '{model_name}'. "
+                "Close unused apps or use a lighter model ('u2netp' or 'isnet-general-use')."
+            ) from exc
+        raise
     _check_cancelled(cancel_event)
 
     pred = np.asarray(ort_outs[0], dtype=np.float32)[:, 0, :, :]
@@ -199,26 +219,100 @@ def _predict_cutout_fast(
     pred = (pred - mi) / denom if denom > 1e-8 else np.zeros_like(pred)
     mask_arr = np.clip(pred * 255.0, 0, 255).astype(np.uint8).squeeze()
 
-    mask = Image.fromarray(mask_arr, mode="L").resize(rgba_src.size, Image.Resampling.LANCZOS)
-    cutout = Image.new("RGBA", rgba_src.size, (0, 0, 0, 0))
-    cutout.paste(rgba_src, (0, 0), mask)
-    mask.close()
-    rgba_src.close()
-    rgb.close()
-    if oriented is not src_img:
-        oriented.close()
-    return cutout
+    raw_mask = Image.fromarray(mask_arr, mode="L")
+    try:
+        if raw_mask.size == oriented.size:
+            res = raw_mask
+            raw_mask = None  # transfer ownership
+            return res
+        return raw_mask.resize(oriented.size, Image.Resampling.LANCZOS)
+    finally:
+        if raw_mask is not None:
+            raw_mask.close()
 
 
-def _raw_cutout_to_rgba(raw_cutout: Any) -> Image.Image:
+def _predict_cutout_fast(
+    src_img: Image.Image,
+    model_name: str,
+    progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Image.Image:
+    """Fast direct ONNX inference (typically <1.5s cold start, no numba/pymatting JIT)."""
+    from PIL import Image, ImageOps
+
+    oriented = ImageOps.exif_transpose(src_img)
+    rgba_src = oriented.convert("RGBA")
+    mask: Image.Image | None = None
+    try:
+        mask = _predict_mask_from_oriented(
+            oriented, model_name, progress_callback, cancel_event=cancel_event
+        )
+        cutout = Image.new("RGBA", rgba_src.size, (0, 0, 0, 0))
+        cutout.paste(rgba_src, (0, 0), mask)
+        return cutout
+    finally:
+        if mask is not None:
+            mask.close()
+        rgba_src.close()
+        if oriented is not src_img:
+            oriented.close()
+
+
+def _bounded_ichol(matrix: Any) -> Any:
+    """Runs PyMatting ichol with matrix-proportional max_nnz to avoid 3.72 GiB over-allocation."""
+    from pymatting.preconditioner.ichol import ichol
+    from pymatting.preconditioner.jacobi import jacobi
+
+    bounded_nnz = min(20_000_000, max(500_000, int(matrix.nnz) * 25))
+    try:
+        return ichol(matrix, max_nnz=bounded_nnz)
+    except (ValueError, MemoryError):
+        return jacobi(matrix)
+
+
+def _run_pymatting_alpha(
+    work_rgba: Image.Image,
+    work_mask: Image.Image,
+    erode_size: int,
+) -> Image.Image:
+    """Applies PyMatting closed-form matting using the bounded ichol preconditioner."""
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+    import numpy as np
     from PIL import Image
+    from pymatting.alpha.estimate_alpha_cf import estimate_alpha_cf
+    from pymatting.foreground.estimate_foreground_ml import estimate_foreground_ml
+    from pymatting.util.util import stack_images
+    from scipy.ndimage import binary_erosion
 
-    if isinstance(raw_cutout, Image.Image):
-        return raw_cutout.convert("RGBA")
-    if isinstance(raw_cutout, (bytes, bytearray)):
-        with Image.open(io.BytesIO(raw_cutout)) as img:
-            return img.convert("RGBA")
-    return Image.fromarray(raw_cutout).convert("RGBA")
+    rgb_work = work_rgba.convert("RGB")
+    try:
+        img_array = np.asarray(rgb_work)
+        mask_array = np.asarray(work_mask)
+
+        is_foreground = mask_array > 240
+        is_background = mask_array < 10
+        if erode_size > 0:
+            structure = np.ones((erode_size, erode_size), dtype=np.uint8)
+            is_foreground = binary_erosion(is_foreground, structure=structure)
+            is_background = binary_erosion(is_background, structure=structure, border_value=1)
+
+        if not np.any(is_foreground) or not np.any(is_background):
+            out = work_rgba.copy()
+            out.putalpha(work_mask)
+            return out
+
+        trimap = np.full(mask_array.shape, dtype=np.uint8, fill_value=128)
+        trimap[is_foreground] = 255
+        trimap[is_background] = 0
+
+        img_norm = img_array / 255.0
+        trimap_norm = trimap / 255.0
+        alpha = estimate_alpha_cf(img_norm, trimap_norm, preconditioner=_bounded_ichol)
+        foreground = estimate_foreground_ml(img_norm, alpha)
+        stacked = np.clip(stack_images(foreground, alpha) * 255, 0, 255).astype(np.uint8)
+        return Image.fromarray(stacked, mode="RGBA")
+    finally:
+        rgb_work.close()
 
 
 def _predict_cutout_alpha_matting(
@@ -227,85 +321,70 @@ def _predict_cutout_alpha_matting(
     progress_callback: Callable[[str, float], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Image.Image:
-    """Fallback to rembg only when Alpha Matting is explicitly enabled (caches Numba JIT)."""
-    _resolve_model_path(model_name, progress_callback, cancel_event=cancel_event)
-    _check_cancelled(cancel_event)
+    """Runs single-session ONNX mask + memory-bounded PyMatting refinement with OOM fallback."""
+    from PIL import Image, ImageOps
+
     os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
     os.makedirs(NUMBA_CACHE_DIR, exist_ok=True)
     os.environ["U2NET_HOME"] = MODEL_CACHE_DIR
     os.environ["NUMBA_CACHE_DIR"] = NUMBA_CACHE_DIR
 
-    if progress_callback is not None:
-        progress_callback("Loading alpha matting engine (first run may take ~1 min)...", 0.2)
-
-    from PIL import Image, ImageOps
-    from rembg import new_session, remove
-
-    with _CACHE_LOCK:
-        session = _REMBG_SESSION_CACHE.get(model_name)
-        if session is not None:
-            _REMBG_SESSION_CACHE.move_to_end(model_name)
-
-    if session is None:
-        session = new_session(model_name)
-        with _CACHE_LOCK:
-            _cache_put(_REMBG_SESSION_CACHE, model_name, session)
-
-    _check_cancelled(cancel_event)
-    if progress_callback is not None:
-        progress_callback("Refining edges with alpha matting...", 0.55)
-
     oriented = ImageOps.exif_transpose(src_img)
     rgba_src = oriented.convert("RGBA")
+    base_mask: Image.Image | None = None
     matted_rgba: Image.Image | None = None
     try:
+        base_mask = _predict_mask_from_oriented(
+            oriented, model_name, progress_callback, cancel_event=cancel_event
+        )
+        _check_cancelled(cancel_event)
+        if progress_callback is not None:
+            progress_callback("Refining edges with alpha matting (first run may take ~1 min)...", 0.8)
+
         orig_w, orig_h = rgba_src.size
         total_pixels = max(1, orig_w * orig_h)
-        budgets = [min(total_pixels, MAX_MATTING_PIXELS), min(total_pixels, MAX_MATTING_PIXELS // 2)]
-        budgets = list(dict.fromkeys(budgets))
+        budgets = list(dict.fromkeys([min(total_pixels, MAX_MATTING_PIXELS), min(total_pixels, MAX_MATTING_PIXELS // 2)]))
 
         used_scaled = False
         for budget in budgets:
             _check_cancelled(cancel_event)
-            work_img: Image.Image = rgba_src
+            work_rgba: Image.Image = rgba_src
+            work_mask: Image.Image = base_mask
             erode_size = 10
             if total_pixels > budget:
                 scale = math.sqrt(budget / total_pixels)
                 target_w = max(1, min(orig_w, int(orig_w * scale)))
                 target_h = max(1, min(orig_h, int(orig_h * scale)))
-                work_img = rgba_src.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                work_rgba = rgba_src.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                work_mask = base_mask.resize((target_w, target_h), Image.Resampling.LANCZOS)
                 erode_size = max(3, min(10, round(10 * scale)))
                 used_scaled = True
             else:
                 used_scaled = False
 
             try:
-                raw_cutout = remove(
-                    work_img,
-                    session=session,
-                    alpha_matting=True,
-                    alpha_matting_erode_size=erode_size,
-                )
-                matted_rgba = _raw_cutout_to_rgba(raw_cutout)
-                if isinstance(raw_cutout, Image.Image) and raw_cutout is not matted_rgba:
-                    raw_cutout.close()
+                matted_rgba = _run_pymatting_alpha(work_rgba, work_mask, erode_size)
                 break
             except MemoryError as exc:
                 logger.warning(
                     "Alpha matting exceeded memory at pixel budget %d (%s); %s",
                     budget,
                     exc,
-                    "retrying at lower resolution." if budget != budgets[-1] else "falling back to fast cutout.",
+                    "retrying at lower resolution." if budget != budgets[-1] else "falling back to ONNX mask.",
                 )
             finally:
-                if work_img is not rgba_src:
-                    work_img.close()
+                if work_rgba is not rgba_src:
+                    work_rgba.close()
+                if work_mask is not base_mask:
+                    work_mask.close()
 
         _check_cancelled(cancel_event)
         if matted_rgba is None:
             if progress_callback is not None:
-                progress_callback("Low memory for alpha matting; using fast cutout...", 0.65)
-            return _predict_cutout_fast(src_img, model_name, progress_callback, cancel_event=cancel_event)
+                progress_callback("Low memory for alpha matting; using ONNX cutout...", 0.9)
+            cutout = Image.new("RGBA", rgba_src.size, (0, 0, 0, 0))
+            cutout.paste(rgba_src, (0, 0), base_mask)
+            return cutout
 
         if not used_scaled or matted_rgba.size == rgba_src.size:
             result = matted_rgba
@@ -322,6 +401,8 @@ def _predict_cutout_alpha_matting(
     finally:
         if matted_rgba is not None:
             matted_rgba.close()
+        if base_mask is not None:
+            base_mask.close()
         rgba_src.close()
         if oriented is not src_img:
             oriented.close()
