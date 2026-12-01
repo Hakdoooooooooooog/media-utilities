@@ -7,6 +7,7 @@ import customtkinter as ctk
 from builders.compress_video.compress import (
     NVENC_PRESET_MAP,
     OUTPUT_FORMATS,
+    UTILIZATION_MODES,
     choose_auto_audio_kbps,
     probe_video,
     resolve_target_height,
@@ -43,6 +44,34 @@ QUICK_MB_PRESETS = ("8", "25", "50", "100")
 FORMAT_LABELS = [f.upper() for f in OUTPUT_FORMATS]
 MAX_HEIGHT_OPTIONS = ["Auto", "2160", "1080", "720", "480", "360"]
 
+def _compute_smart_presets(size_mb: float | None) -> list[int]:
+    """Returns 4 friendly target-MB presets scaled to the input video's file size."""
+    if size_mb is None or size_mb <= 0:
+        return [8, 25, 50, 100]
+    if size_mb <= 15:
+        return [2, 4, 6, 10]
+    if size_mb <= 35:
+        return [5, 8, 15, 25]
+    if size_mb <= 75:
+        return [8, 15, 25, 50]
+    if size_mb <= 160:
+        return [8, 25, 50, 100]
+    if size_mb <= 400:
+        return [25, 50, 100, 200]
+    if size_mb <= 900:
+        return [50, 100, 250, 500]
+    if size_mb <= 2000:
+        return [100, 250, 500, 1000]
+    # Very large (> 2 GB) files: snap 15%, 30%, 50%, 70% to clean 100 MB steps
+    steps = []
+    for ratio in (0.15, 0.30, 0.50, 0.70):
+        val = max(100, int(round((size_mb * ratio) / 100.0) * 100))
+        if val not in steps:
+            steps.append(val)
+    while len(steps) < 4:
+        steps.append(steps[-1] + 250)
+    return steps[:4]
+
 
 class CompressVideoPanel(ctk.CTkFrame):
     def __init__(
@@ -78,6 +107,8 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.ffprobe_bin: str | None = None
         self.has_libx265 = False
         self.gpu_encoders: dict[bool, tuple[str, str] | None] = {False: None, True: None}
+        self._badges = None
+        self._pre_webm_codec: tuple[bool, bool] | None = None
 
         self._init_vars()
         self._build()
@@ -94,6 +125,7 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.max_fps_var = tk.StringVar(value=DEFAULT_SETTINGS["max_fps"])
         self.audio_bitrate_var = tk.StringVar(value=DEFAULT_SETTINGS["audio_bitrate"])
         self.threads_var = tk.StringVar(value=DEFAULT_SETTINGS["threads"])
+        self.utilization_var = tk.StringVar(value=DEFAULT_SETTINGS["utilization"])
         self.gpu_var = tk.BooleanVar(value=DEFAULT_SETTINGS["use_gpu"])
         self.hevc_var = tk.BooleanVar(value=DEFAULT_SETTINGS["use_hevc"])
         self.auto_scale_var = tk.BooleanVar(value=DEFAULT_SETTINGS["auto_scale"])
@@ -198,11 +230,12 @@ class CompressVideoPanel(ctk.CTkFrame):
         t_entry.pack(side="left", padx=(0, 8))
         self._add_tooltip([t_lbl, t_entry], "Target file size in MB (5% container buffer applied).")
 
+        self._preset_chips: list[ctk.CTkButton] = []
         for preset_mb in QUICK_MB_PRESETS:
             chip = ctk.CTkButton(
                 top,
                 text=f"{preset_mb} MB",
-                width=52,
+                width=60,
                 height=30,
                 font=FONT_MICRO,
                 fg_color=SURFACE_ALT,
@@ -214,6 +247,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             )
             chip.pack(side="left", padx=(0, 5))
             self._add_tooltip(chip, f"Quick-set target size to {preset_mb} MB.")
+            self._preset_chips.append(chip)
 
         self.accordion_btn = ctk.CTkButton(
             top,
@@ -241,6 +275,17 @@ class CompressVideoPanel(ctk.CTkFrame):
             est_strip, text="Select a video to preview bitrate & resolution", font=FONT_SMALL, text_color=TEXT_MUTED, anchor="w"
         )
         self.estimate_label.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=7)
+
+        self.warn_label = ctk.CTkLabel(
+            opts_card,
+            text="",
+            font=FONT_MICRO,
+            text_color="#f59e0b",
+            anchor="w",
+            justify="left",
+            wraplength=680,
+        )
+        self._warn_visible = False
 
         # Collapsible Advanced section (2 clean rows x 3 columns + toggles)
         self.accordion_body = ctk.CTkFrame(
@@ -313,6 +358,24 @@ class CompressVideoPanel(ctk.CTkFrame):
             command=lambda _v: self._on_change(), **MENU_STYLE
         ).grid(row=3, column=2, padx=6, pady=(0, 6), sticky="ew")
 
+        util_row = ctk.CTkFrame(self.accordion_body, fg_color="transparent")
+        util_row.pack(fill="x", padx=16, pady=(2, 6))
+        util_lbl = ctk.CTkLabel(util_row, text="CPU Utilization", font=FONT_SMALL, text_color=TEXT_SECONDARY)
+        util_lbl.pack(side="left", padx=(0, 10))
+        util_seg = ctk.CTkSegmentedButton(
+            util_row,
+            values=list(UTILIZATION_MODES),
+            variable=self.utilization_var,
+            command=lambda _v: self._on_change(),
+            height=28,
+            font=FONT_MICRO,
+        )
+        util_seg.pack(side="left")
+        self._add_tooltip(
+            [util_lbl, util_seg],
+            "Balanced: keeps 2 threads free + Below Normal priority so PC stays snappy. Max Speed: all cores + Normal priority. Eco / Cool: half cores + Below Normal priority.",
+        )
+
         toggles = ctk.CTkFrame(self.accordion_body, fg_color="transparent")
         toggles.pack(fill="x", padx=14, pady=(4, 12))
 
@@ -331,10 +394,36 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.target_mb_var.set(value)
         self.refresh_estimate()
 
+    def _update_preset_chips(self, size_mb: float | None):
+        if not hasattr(self, "_preset_chips"):
+            return
+        vals = _compute_smart_presets(size_mb)
+        for chip, mb_val in zip(self._preset_chips, vals):
+            s_val = str(mb_val)
+            chip.configure(
+                text=f"{s_val} MB",
+                command=lambda v=s_val: self._set_target_preset(v),
+            )
+
+    def _set_warning(self, message: str):
+        if not hasattr(self, "warn_label"):
+            return
+        if message:
+            self.warn_label.configure(text=message)
+            if not self._warn_visible:
+                if self._accordion_open:
+                    self.warn_label.pack(before=self.accordion_body, fill="x", padx=16, pady=(0, 10))
+                else:
+                    self.warn_label.pack(fill="x", padx=16, pady=(0, 10))
+                self._warn_visible = True
+        elif self._warn_visible:
+            self.warn_label.pack_forget()
+            self._warn_visible = False
+
     def _bind_traces(self):
         for v in (
             self.target_mb_var, self.output_format_var, self.preset_var, self.max_height_var,
-            self.max_fps_var, self.audio_bitrate_var, self.threads_var,
+            self.max_fps_var, self.audio_bitrate_var, self.threads_var, self.utilization_var,
             self.gpu_var, self.hevc_var, self.auto_scale_var, self.force_var,
         ):
             v.trace_add("write", lambda *_a: None if self._suppress else self._on_change())
@@ -388,6 +477,8 @@ class CompressVideoPanel(ctk.CTkFrame):
             finally:
                 self._suppress = False
             self._size_mb = self._duration_s = self._height = self._has_audio = None
+            avg_mb = total_mb / max(len(valid), 1)
+            self._update_preset_chips(avg_mb)
             self.meta_label.configure(
                 text=f"Batch: {len(valid)} videos • {total_mb:.1f} MB total", text_color="#60a5fa"
             )
@@ -400,6 +491,7 @@ class CompressVideoPanel(ctk.CTkFrame):
 
     def _clear_queue(self):
         self.queued_files = []
+        self._update_preset_chips(None)
         self.clear_queue_btn.pack_forget()
         self.input_var.set("")
         if not self._custom_output:
@@ -422,6 +514,8 @@ class CompressVideoPanel(ctk.CTkFrame):
             self.audio_bitrate_var.set(aud_val if aud_val in VALID_AUDIO_BITRATES else "Auto")
             valid_t = self._thread_options()
             self.threads_var.set(norm["threads"] if norm["threads"] in valid_t else "Auto")
+            util_v = norm.get("utilization", "Balanced")
+            self.utilization_var.set(util_v if util_v in UTILIZATION_MODES else "Balanced")
             self.gpu_var.set(norm["use_gpu"])
             self.hevc_var.set(norm["use_hevc"])
             self.auto_scale_var.set(norm["auto_scale"])
@@ -446,6 +540,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             "max_fps": self.max_fps_var.get(),
             "audio_bitrate": self.audio_bitrate_var.get(),
             "threads": self.threads_var.get(),
+            "utilization": self.utilization_var.get(),
             "use_gpu": bool(self.gpu_var.get()),
             "use_hevc": bool(self.hevc_var.get()),
             "auto_scale": bool(self.auto_scale_var.get()),
@@ -457,6 +552,7 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.ffprobe_bin = ffprobe_bin
         self.has_libx265 = has_libx265
         self.gpu_encoders = gpu_encoders
+        self._badges = badges
         self._capabilities_ready = True
 
         if not ffprobe_bin:
@@ -484,13 +580,30 @@ class CompressVideoPanel(ctk.CTkFrame):
             self.probe_current(log_selection=False)
 
     def sync_codec_options(self, badges=None):
+        active_badges = badges or self._badges
         self._suppress = True
         try:
             is_webm = self.selected_output_format() == "webm"
             if is_webm:
+                if self._pre_webm_codec is None and (self.gpu_var.get() or self.hevc_var.get()):
+                    self._pre_webm_codec = (bool(self.gpu_var.get()), bool(self.hevc_var.get()))
+                self.gpu_var.set(False)
+                self.hevc_var.set(False)
                 self.gpu_chk.configure(state="disabled")
                 self.hevc_chk.configure(state="disabled")
+                if active_badges:
+                    avail_any = self.gpu_encoders.get(False) or self.gpu_encoders.get(True)
+                    if avail_any is not None:
+                        vendor, codec = avail_any
+                        active_badges.set_gpu(f"{vendor.upper()} ({codec})", False)
+                    else:
+                        active_badges.set_gpu(None, False)
             else:
+                if self._pre_webm_codec is not None:
+                    prev_gpu, prev_hevc = self._pre_webm_codec
+                    self._pre_webm_codec = None
+                    self.gpu_var.set(prev_gpu)
+                    self.hevc_var.set(prev_hevc)
                 hevc_ok = self.has_libx265 or (self.gpu_encoders[True] is not None)
                 self.hevc_chk.configure(state="normal" if hevc_ok else "disabled")
                 if not hevc_ok:
@@ -502,13 +615,13 @@ class CompressVideoPanel(ctk.CTkFrame):
                 if avail is None:
                     self.gpu_var.set(False)
                     self.gpu_chk.configure(state="disabled")
-                    if badges:
-                        badges.set_gpu(None, False)
+                    if active_badges:
+                        active_badges.set_gpu(None, False)
                 else:
                     self.gpu_chk.configure(state="normal")
                     vendor, codec = avail
-                    if badges:
-                        badges.set_gpu(f"{vendor.upper()} ({codec})", bool(self.gpu_var.get()))
+                    if active_badges:
+                        active_badges.set_gpu(f"{vendor.upper()} ({codec})", bool(self.gpu_var.get()))
         finally:
             self._suppress = False
         self.refresh_estimate()
@@ -559,6 +672,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             self._size_mb = self._duration_s = self._height = self._has_audio = None
             self._last_probed = None
             if not raw:
+                self._update_preset_chips(None)
                 self.meta_label.configure(text="Drop video(s) anywhere or browse", text_color=TEXT_MUTED)
             self.refresh_estimate()
             return
@@ -581,6 +695,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             return
         size_mb = os.path.getsize(path) / (1024 * 1024)
         self._size_mb = size_mb
+        self._update_preset_chips(size_mb)
         self._last_probed = path
 
         if self.ffprobe_bin:
@@ -675,11 +790,13 @@ class CompressVideoPanel(ctk.CTkFrame):
                 text=f"{len(self.queued_files)} files -> ~{self.target_mb_var.get().strip()} MB each ({fmt_u})",
                 text_color="#60a5fa",
             )
+            self._set_warning("")
             return
         if not self._duration_s or self._duration_s <= 0:
             self.estimate_label.configure(
                 text="Select a video to preview bitrate & resolution", text_color=TEXT_MUTED
             )
+            self._set_warning("")
             return
         try:
             target_mb = float(self.target_mb_var.get().strip())
@@ -687,12 +804,14 @@ class CompressVideoPanel(ctk.CTkFrame):
                 raise ValueError
         except ValueError:
             self.estimate_label.configure(text="Invalid MB value", text_color=ERR_TEXT)
+            self._set_warning("")
             return
 
         if self._size_mb is not None and not self.force_var.get() and self._size_mb <= target_mb:
             self.estimate_label.configure(
                 text=f"~{self._size_mb:.2f} MB (will skip; already <= {target_mb:g} MB)", text_color=TEXT_SECONDARY
             )
+            self._set_warning("")
             return
 
         total_kbps = (target_mb * 8192 * 0.95) / self._duration_s
@@ -708,6 +827,7 @@ class CompressVideoPanel(ctk.CTkFrame):
         v_kbps = int(total_kbps - a_kbps)
         if v_kbps < 50:
             self.estimate_label.configure(text=f"Target too small ({v_kbps}k video bitrate)", text_color=ERR_TEXT)
+            self._set_warning("")
             return
 
         res_s = ""
@@ -724,6 +844,17 @@ class CompressVideoPanel(ctk.CTkFrame):
             text=f"{fmt_u}  •  ~{target_mb:.1f} MB  •  {v_kbps}k video / {a_lbl}{res_s}{fps_s}",
             text_color="#60a5fa",
         )
+
+        warns: list[str] = []
+        if self._size_mb and self._size_mb > 0:
+            pct_of_src = (target_mb / self._size_mb) * 100.0
+            if pct_of_src <= 25.0 or v_kbps < 900:
+                warns.append(
+                    f"⚠ Small target ({pct_of_src:.0f}% of source) — heavier compression takes longer and may soften detail."
+                )
+        if fmt_u == "WEBM" and self._duration_s >= 180:
+            warns.append("VP9 runs on CPU and takes longer on long videos; MP4/MKV with GPU is faster.")
+        self._set_warning("  ".join(warns))
 
     def cancel_timers(self):
         if self._probe_timer:

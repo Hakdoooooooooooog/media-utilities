@@ -8,9 +8,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from tqdm import tqdm
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_BELOW_NORMAL_PRIORITY = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
 _WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -19,6 +22,7 @@ _WINDOWS_RESERVED_NAMES = {
 }
 
 OUTPUT_FORMATS = ("mp4", "mkv", "mov", "webm")
+UTILIZATION_MODES = ("Balanced", "Max Speed", "Eco / Cool")
 
 NVENC_PRESET_MAP = {
     "ultrafast": "p1",
@@ -49,9 +53,9 @@ VP9_CPU_USED_MAP = {
     "superfast": "5",
     "veryfast": "4",
     "faster": "4",
-    "fast": "3",
-    "medium": "2",
-    "slow": "1",
+    "fast": "4",
+    "medium": "3",
+    "slow": "2",
     "slower": "1",
     "veryslow": "0",
 }
@@ -87,6 +91,57 @@ def normalize_output_format(fmt: str | None) -> str:
     if cleaned not in OUTPUT_FORMATS:
         raise ValueError(f"Unsupported output format '{fmt}'. Supported: {', '.join(OUTPUT_FORMATS)}.")
     return cleaned
+
+
+def resolve_utilization(
+    utilization: str,
+    explicit_threads: int | None,
+    is_webm: bool,
+) -> tuple[int, int]:
+    """Returns (effective_threads, creationflags) for the chosen CPU utilization strategy."""
+    cpus = os.cpu_count() or 4
+    mode = utilization if utilization in UTILIZATION_MODES else "Balanced"
+
+    if explicit_threads is not None:
+        eff_threads = max(1, min(explicit_threads, cpus))
+    elif mode == "Max Speed":
+        eff_threads = cpus
+    elif mode == "Eco / Cool":
+        eff_threads = max(2, cpus // 2)
+    else:
+        # Balanced: leave 2 logical threads headroom so the OS & browser stay responsive
+        eff_threads = max(2, cpus - 2) if cpus > 4 else max(1, cpus - 1)
+
+    if is_webm:
+        # libvpx-vp9 caps internal worker threads cleanly at 16
+        eff_threads = min(eff_threads, 16)
+
+    flags = _NO_WINDOW
+    if mode in ("Balanced", "Eco / Cool"):
+        flags |= _BELOW_NORMAL_PRIORITY
+    return eff_threads, flags
+
+
+def _vp9_tile_args(target_height: int) -> list[str]:
+    """Chooses resolution-appropriate VP9 tile counts so row-mt scales across multi-core CPUs."""
+    if target_height >= 1440:
+        cols, rows = "3", "1"
+    elif target_height >= 720:
+        cols, rows = "2", "1"
+    else:
+        cols, rows = "1", "0"
+    return ["-tile-columns", cols, "-tile-rows", rows, "-frame-parallel", "1", "-row-mt", "1"]
+
+
+def _format_eta(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins:02d}m"
 
 
 def find_binary(name: str) -> str:
@@ -423,8 +478,10 @@ def run_ffmpeg_with_progress(
     desc: str,
     cwd: str,
     progress_callback: Callable[[str, float], None] | None = None,
+    fps: float | None = None,
+    creationflags: int = _NO_WINDOW,
 ):
-    """Runs FFmpeg with a real-time tqdm bar (and optional callback), safe stderr, and Ctrl+C handling."""
+    """Runs FFmpeg with real-time + optimistic progress (including frame-based fallback for VP9 Pass 1)."""
     full_cmd = [
         command[0],
         "-progress", "pipe:1",
@@ -433,8 +490,72 @@ def run_ffmpeg_with_progress(
         *command[1:],
     ]
 
+    est_total_frames = (duration * fps) if (fps and fps > 0 and duration > 0) else None
+    start_ts = time.monotonic()
+    state = {
+        "real_frac": 0.0,
+        "shown_frac": 0.0,
+        "speed_x": None,
+        "last_real_ts": start_ts,
+        "done": False,
+    }
+    state_lock = threading.Lock()
+
+    def _build_label(frac: float, speed_x: float | None, elapsed: float) -> str:
+        parts = [desc]
+        if speed_x and speed_x > 0.01:
+            parts.append(f"{speed_x:.2f}x")
+            if 0.01 < frac < 0.995:
+                rem_sec = (duration * (1.0 - frac)) / speed_x
+                parts.append(f"ETA {_format_eta(rem_sec)}")
+        elif elapsed >= 2.0 and frac < 0.995:
+            if frac >= 0.02:
+                rem_sec = (elapsed / frac) * (1.0 - frac)
+                parts.append(f"ETA {_format_eta(rem_sec)}")
+            else:
+                parts.append(f"{_format_eta(elapsed)} elapsed")
+        return "  •  ".join(parts)
+
     if progress_callback is not None:
-        progress_callback(desc, 0.0)
+        progress_callback(desc, 0.01)
+
+    stop_ticker = threading.Event()
+
+    def _optimistic_ticker():
+        # Gently advances optimistic progress during warmup or sparse encoder flushes
+        while not stop_ticker.wait(0.6):
+            if progress_callback is None:
+                continue
+            now = time.monotonic()
+            with state_lock:
+                if state["done"]:
+                    break
+                real_f = state["real_frac"]
+                shown_f = state["shown_frac"]
+                speed_x = state["speed_x"]
+                elapsed = now - start_ts
+                since_real = now - state["last_real_ts"]
+
+                if real_f <= 0.001:
+                    # Warmup / header-only phase: smoothly ease toward 12% asymptotically
+                    opt = 0.12 * (1.0 - (1.0 / (1.0 + elapsed / 12.0)))
+                    shown_f = max(shown_f, min(opt, 0.12))
+                elif since_real >= 1.0 and shown_f < 0.985:
+                    # Extrapolate gently between FFmpeg progress flushes, capped +4% ahead of last real tick
+                    if speed_x and speed_x > 0.01 and duration > 0:
+                        est_step = (speed_x * since_real) / duration
+                    else:
+                        est_step = (real_f / max(elapsed, 1.0)) * since_real * 0.5
+                    cap = min(0.985, real_f + 0.04)
+                    shown_f = max(shown_f, min(real_f + est_step, cap))
+
+                state["shown_frac"] = shown_f
+                lbl = _build_label(shown_f, speed_x, elapsed)
+            progress_callback(lbl, shown_f)
+
+    ticker_thread = threading.Thread(target=_optimistic_ticker, daemon=True)
+    if progress_callback is not None:
+        ticker_thread.start()
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
         process = subprocess.Popen(
@@ -446,7 +567,7 @@ def run_ffmpeg_with_progress(
             errors="replace",
             bufsize=1,
             cwd=cwd,
-            creationflags=_NO_WINDOW,
+            creationflags=creationflags,
         )
 
         try:
@@ -457,22 +578,65 @@ def run_ffmpeg_with_progress(
                 disable=progress_callback is not None,
             ) as pbar:
                 if process.stdout:
-                    for line in process.stdout:
-                        line = line.strip()
-                        if line.startswith("out_time_us="):
-                            val = line.split("=", 1)[1]
+                    cur_frame: int | None = None
+                    cur_speed: float | None = None
+                    cur_time_sec: float | None = None
+
+                    for raw_line in process.stdout:
+                        line = raw_line.strip()
+                        if "=" not in line:
+                            continue
+                        key, val = line.split("=", 1)
+                        val = val.strip()
+
+                        if key in ("out_time_us", "out_time_ms"):
                             if val.isdigit():
-                                current_sec = int(val) / 1_000_000
-                                fraction = min(max(current_sec / duration, 0.0), 1.0)
-                                pbar.n = min(round(current_sec, 1), pbar.total)
+                                sec = int(val) / 1_000_000
+                                if sec > 0:
+                                    cur_time_sec = sec
+                        elif key == "out_time":
+                            parsed = _parse_hms_duration(val)
+                            if parsed:
+                                cur_time_sec = parsed
+                        elif key == "frame":
+                            if val.isdigit():
+                                cur_frame = int(val)
+                        elif key == "speed":
+                            s_clean = val.rstrip("xX").strip()
+                            sp = _parse_float(s_clean)
+                            if sp:
+                                cur_speed = sp
+                        elif key == "progress":
+                            now = time.monotonic()
+                            if val == "end":
+                                with state_lock:
+                                    state["real_frac"] = 1.0
+                                    state["shown_frac"] = 1.0
+                                    state["done"] = True
+                                pbar.n = pbar.total
                                 pbar.refresh()
                                 if progress_callback is not None:
-                                    progress_callback(desc, fraction)
-                        elif line == "progress=end":
-                            pbar.n = pbar.total
-                            pbar.refresh()
-                            if progress_callback is not None:
-                                progress_callback(desc, 1.0)
+                                    progress_callback(desc, 1.0)
+                            else:
+                                frac = 0.0
+                                if cur_time_sec is not None and duration > 0:
+                                    frac = min(max(cur_time_sec / duration, 0.0), 0.995)
+                                elif cur_frame and est_total_frames and est_total_frames > 0:
+                                    # Essential for VP9 Pass 1 where out_time_us stays N/A or 0
+                                    frac = min(max(cur_frame / est_total_frames, 0.0), 0.995)
+
+                                if frac > 0:
+                                    with state_lock:
+                                        state["real_frac"] = max(state["real_frac"], frac)
+                                        state["shown_frac"] = max(state["shown_frac"], state["real_frac"])
+                                        state["speed_x"] = cur_speed or state["speed_x"]
+                                        state["last_real_ts"] = now
+                                        shown_f = state["shown_frac"]
+                                        sp_x = state["speed_x"]
+                                    pbar.n = min(round(frac * duration, 1), pbar.total)
+                                    pbar.refresh()
+                                    if progress_callback is not None:
+                                        progress_callback(_build_label(shown_f, sp_x, now - start_ts), shown_f)
             process.wait()
         except KeyboardInterrupt:
             process.terminate()
@@ -481,6 +645,10 @@ def run_ffmpeg_with_progress(
             except subprocess.TimeoutExpired:
                 process.kill()
             raise
+        finally:
+            with state_lock:
+                state["done"] = True
+            stop_ticker.set()
 
         if process.returncode != 0:
             stderr_file.seek(0)
@@ -503,6 +671,7 @@ def compress_to_target_size(
     max_fps: int | None = 60,
     auto_scale: bool = True,
     threads: int | None = None,
+    utilization: str = "Balanced",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
 ) -> str | None:
@@ -591,8 +760,10 @@ def compress_to_target_size(
 
     # Cap FPS only if source exceeds max_fps (never upsamples low-FPS sources)
     fps_args: list[str] = []
+    effective_fps = info.fps or 30.0
     if max_fps is not None and (info.fps is None or info.fps > max_fps + 0.5):
         fps_args = ["-r", str(max_fps)]
+        effective_fps = float(max_fps)
 
     mux_args = [
         "-max_muxing_queue_size", "4096",
@@ -615,7 +786,8 @@ def compress_to_target_size(
         gpu_vendor = None
         codec = "libx265" if use_hevc else "libx264"
 
-    thread_args = ["-threads", str(threads)] if threads else []
+    eff_threads, proc_flags = resolve_utilization(utilization, threads, is_webm=is_webm)
+    thread_args = ["-threads", str(eff_threads)]
 
     audio_label = (
         f"{effective_audio_kbps}k {'opus' if is_webm else 'aac'} stereo 48kHz"
@@ -628,24 +800,24 @@ def compress_to_target_size(
         else f"{source_height}p (original)"
     )
     fps_label = f" | FPS: cap {max_fps}" if fps_args else ""
-    thread_label = f" | Threads: {threads}" if (thread_args and not gpu_vendor) else ""
+    util_label = f" | {utilization} ({eff_threads}T)" if not gpu_vendor else f" | {utilization}"
     print(f"Input:  '{input_abs}' ({input_mb:.2f} MB, {duration:.1f}s)")
     print(f"Output: '{output_abs}' ({fmt.upper()}, target ~{target_mb} MB)")
     print(
         f"Encoder: {codec} | Resolution: {res_label} | "
-        f"Video: {video_kbps}k | Audio: {audio_label} | Preset: {preset}{fps_label}{thread_label}\n"
+        f"Video: {video_kbps}k | Audio: {audio_label} | Preset: {preset}{fps_label}{util_label}\n"
     )
 
     temp_fd, temp_output = tempfile.mkstemp(suffix=f".{fmt}", dir=dest_dir or ".")
     os.close(temp_fd)
 
-    def _pass_cb(pass_idx: int, total_passes: int) -> Callable[[str, float], None] | None:
+    def _weighted_cb(start_frac: float, span_frac: float) -> Callable[[str, float], None] | None:
         outer_cb = progress_callback
         if outer_cb is None:
             return None
 
         def _cb(desc: str, frac: float):
-            overall = ((pass_idx - 1) + frac) / total_passes
+            overall = start_frac + (min(max(frac, 0.0), 1.0) * span_frac)
             pct = int(round(overall * 100))
             outer_cb(f"{desc} — {pct}%", overall)
 
@@ -655,7 +827,8 @@ def compress_to_target_size(
         compat_args = _compat_codec_args(fmt, use_hevc, target_height, gpu_vendor=None)
         if is_webm:
             passlog = os.path.join(work_dir, "vp9_2pass")
-            vp9_speed = VP9_CPU_USED_MAP.get(preset, "2")
+            vp9_speed = VP9_CPU_USED_MAP.get(preset, "3")
+            tile_args = _vp9_tile_args(target_height)
             run_ffmpeg_with_progress(
                 [
                     ffmpeg_bin, "-y", "-i", input_abs,
@@ -663,7 +836,8 @@ def compress_to_target_size(
                     *vf_args, *fps_args,
                     "-c:v", "libvpx-vp9", *compat_args,
                     "-b:v", f"{video_kbps}k",
-                    "-row-mt", "1", "-cpu-used", "4",
+                    "-deadline", "good", "-cpu-used", "4",
+                    *tile_args,
                     *thread_args,
                     "-pass", "1", "-passlogfile", passlog,
                     "-an", "-max_muxing_queue_size", "4096",
@@ -672,7 +846,9 @@ def compress_to_target_size(
                 duration,
                 desc="Pass 1/2 (VP9 Analyzing)",
                 cwd=work_dir,
-                progress_callback=_pass_cb(1, 2),
+                progress_callback=_weighted_cb(0.0, 0.20),
+                fps=effective_fps,
+                creationflags=proc_flags,
             )
             run_ffmpeg_with_progress(
                 [
@@ -681,7 +857,9 @@ def compress_to_target_size(
                     *vf_args, *fps_args,
                     "-c:v", "libvpx-vp9", *compat_args,
                     "-b:v", f"{video_kbps}k",
-                    "-row-mt", "1", "-cpu-used", vp9_speed,
+                    "-deadline", "good", "-cpu-used", vp9_speed,
+                    "-auto-alt-ref", "1", "-lag-in-frames", "25",
+                    *tile_args,
                     *thread_args,
                     "-pass", "2", "-passlogfile", passlog,
                     *audio_args,
@@ -691,7 +869,9 @@ def compress_to_target_size(
                 duration,
                 desc="Pass 2/2 (VP9 Encoding)",
                 cwd=work_dir,
-                progress_callback=_pass_cb(2, 2),
+                progress_callback=_weighted_cb(0.20, 0.80),
+                fps=effective_fps,
+                creationflags=proc_flags,
             )
             return
 
@@ -722,7 +902,9 @@ def compress_to_target_size(
             duration,
             desc="Pass 1/2 (Analyzing)",
             cwd=work_dir,
-            progress_callback=_pass_cb(1, 2),
+            progress_callback=_weighted_cb(0.0, 0.25),
+            fps=effective_fps,
+            creationflags=proc_flags,
         )
 
         run_ffmpeg_with_progress(
@@ -742,7 +924,9 @@ def compress_to_target_size(
             duration,
             desc="Pass 2/2 (Encoding)",
             cwd=work_dir,
-            progress_callback=_pass_cb(2, 2),
+            progress_callback=_weighted_cb(0.25, 0.75),
+            fps=effective_fps,
+            creationflags=proc_flags,
         )
 
     try:
@@ -791,7 +975,9 @@ def compress_to_target_size(
                         duration,
                         desc=f"GPU Encoding ({codec})",
                         cwd=work_dir,
-                        progress_callback=_pass_cb(1, 1),
+                        progress_callback=_weighted_cb(0.0, 1.0),
+                        fps=effective_fps,
+                        creationflags=proc_flags,
                     )
                 except RuntimeError as gpu_err:
                     print(
@@ -892,6 +1078,12 @@ def parse_args():
         help="Limit CPU threads during software encoding to reduce heat (e.g. 6 or 8)",
     )
     parser.add_argument(
+        "--utilization",
+        default="Balanced",
+        choices=list(UTILIZATION_MODES),
+        help="CPU utilization & OS process priority strategy (default: Balanced)",
+    )
+    parser.add_argument(
         "-f", "--force",
         action="store_true",
         help="Re-encode even if the input file is already smaller than target_mb",
@@ -917,6 +1109,7 @@ if __name__ == "__main__":
             max_fps=None if args.max_fps == 0 else args.max_fps,
             auto_scale=not args.no_auto_scale,
             threads=args.threads,
+            utilization=args.utilization,
             force=args.force,
         )
     except KeyboardInterrupt:

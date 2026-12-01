@@ -2,7 +2,7 @@ import json
 import os
 import sys
 
-from builders.compress_video.compress import NVENC_PRESET_MAP, OUTPUT_FORMATS
+from builders.compress_video.compress import NVENC_PRESET_MAP, OUTPUT_FORMATS, UTILIZATION_MODES
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -33,6 +33,7 @@ DEFAULT_SETTINGS: dict = {
     "max_fps": "Auto (cap 60)",
     "audio_bitrate": "Auto",
     "threads": "Auto",
+    "utilization": "Balanced",
     "use_gpu": False,
     "use_hevc": False,
     "auto_scale": True,
@@ -78,6 +79,11 @@ def normalize_settings(raw: dict | None) -> dict:
         else "Auto"
     )
     merged["threads"] = str(merged["threads"])
+    merged["utilization"] = (
+        str(merged["utilization"])
+        if str(merged["utilization"]) in UTILIZATION_MODES
+        else "Balanced"
+    )
     merged["use_gpu"] = bool(merged["use_gpu"])
     merged["use_hevc"] = bool(merged["use_hevc"])
     merged["auto_scale"] = bool(merged["auto_scale"])

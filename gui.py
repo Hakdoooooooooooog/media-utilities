@@ -113,11 +113,12 @@ class _EncoderBadges(ctk.CTkFrame):
         self.hevc_badge.configure(text="HEVC: N/A", text_color="#f87171")
 
 
-_BaseCTk = (
-    type("_DnDCTk", (ctk.CTk, TkinterDnD.DnDWrapper), {})
-    if _HAS_DND and TkinterDnD is not None
-    else ctk.CTk
-)
+if _HAS_DND and TkinterDnD is not None:
+    class _BaseCTk(ctk.CTk, TkinterDnD.DnDWrapper):  # type: ignore[misc]
+        pass
+else:
+    class _BaseCTk(ctk.CTk):
+        pass
 
 
 class MediaUtilitiesGUI(_BaseCTk):
@@ -448,15 +449,15 @@ class MediaUtilitiesGUI(_BaseCTk):
         self._switch_tool_ui(tool)
         self._on_setting_changed()
 
-    def _save_if_dirty(self, quiet: bool = False) -> bool:
+    def _save_if_dirty(self, quiet: bool = False) -> None:
         if self._loading:
-            return False
+            return
         current = normalize_settings(self.collect_settings())
         if current == self._last_saved_settings:
-            return False
+            return
         self._config_data["last_settings"] = current
         self._last_saved_settings = current
-        return self.flush_config(quiet=quiet)
+        self.flush_config(quiet=quiet)
 
     def _on_setting_changed(self):
         if self._loading:
@@ -486,11 +487,11 @@ class MediaUtilitiesGUI(_BaseCTk):
         self.profile_bar.autosave_label.configure(text="Saving...", text_color="#60a5fa")
         self._save_timer = self.after(400, _write)
 
-    def flush_config(self, quiet: bool = False, force: bool = False) -> bool:
+    def flush_config(self, quiet: bool = False, force: bool = False) -> None:
         try:
             serialized = json.dumps(self._config_data, sort_keys=True)
             if not force and serialized == self._last_written_json:
-                return False
+                return
             save_config_store(self._config_data)
             self._last_written_json = serialized
             self._last_saved_settings = normalize_settings(self._config_data.get("last_settings"))
@@ -498,11 +499,9 @@ class MediaUtilitiesGUI(_BaseCTk):
                 self.profile_bar.autosave_label.configure(
                     text=f"Saved {datetime.now().strftime('%H:%M:%S')}", text_color="#56d364"
                 )
-            return True
         except Exception as exc:
             if not quiet:
                 self.footer.append_log(f"Save failed: {exc}", "WARN")
-            return False
 
     def _test_encoder(self, codec: str) -> bool:
         if not self.ffmpeg_bin:
@@ -727,6 +726,7 @@ class MediaUtilitiesGUI(_BaseCTk):
             audio_kbps, mute_audio = self.compress_panel.selected_audio_option()
             use_gpu = self.compress_panel.gpu_var.get()
             use_hevc = self.compress_panel.hevc_var.get()
+            utilization = self.compress_panel.utilization_var.get()
             auto_scale = self.compress_panel.auto_scale_var.get()
             force = self.compress_panel.force_var.get()
             out_dir = self.compress_panel.last_dir
@@ -762,6 +762,7 @@ class MediaUtilitiesGUI(_BaseCTk):
                         max_fps=max_fps,
                         auto_scale=auto_scale,
                         threads=threads,
+                        utilization=utilization,
                         force=force,
                         progress_callback=_cb,
                     )

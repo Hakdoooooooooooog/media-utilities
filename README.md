@@ -16,8 +16,10 @@ A fast, offline-first desktop utility suite built with Python and CustomTkinter 
   - **Diff-Gated Auto-Save & Profiles:** Persists real configuration changes to `config.json` with reusable presets (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) and a `400ms` JSON-diffed auto-save that ignores ephemeral UI actions (dropping files, clicking PDF page checkboxes, or changing filenames within the same folder).
 
 - **Target-Size Video Compression (`builders/compress_video/compress.py`):**
-  - Compresses single videos or multi-file batches (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.m4v`, `.flv`, `.wmv`, `.ts`, `.m2ts`, `.mts`, `.mpg`, `.mpeg`, `.3gp`, `.ogv`) to a target file size (MB) with a 5% container overhead buffer and quick-pick preset chips (`8 MB`, `25 MB`, `50 MB`, `100 MB`).
-  - **Multi-Format Output & Advanced Controls:** Choose **Output Format** (`MP4`, `MKV`, `MOV`, or VP9+Opus `WEBM`), **Preset**, **Max Height** (`Auto` down to `360p`), **Max FPS** (`Auto (cap 60)`, `Original`, `60`, `30`, `24`), **Audio Bitrate** (`Auto`, `192k`–`48k`, or `Mute` to allocate 100% of the target size to video), and **CPU Threads**—all reflected in the live bitrate estimate and saved in presets.
+  - Compresses single videos or multi-file batches (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.m4v`, `.flv`, `.wmv`, `.ts`, `.m2ts`, `.mts`, `.mpg`, `.mpeg`, `.3gp`, `.ogv`) to a target file size (MB) with a 5% container overhead buffer.
+  - **Adaptive Target Presets & Warnings:** Quick-pick MB preset chips automatically scale to the loaded video's size (e.g., `100 / 250 / 500 / 1000 MB` for 1 GB+ recordings, `8 / 25 / 50 / 100 MB` for smaller clips), and an inline warning alerts you when a tight target or long CPU VP9 encode will take longer.
+  - **Multi-Format Output & Advanced Controls:** Choose **Output Format** (`MP4`, `MKV`, `MOV`, or multi-tile VP9+Opus `WEBM`), **Preset**, **Max Height** (`Auto` down to `360p`), **Max FPS** (`Auto (cap 60)`, `Original`, `60`, `30`, `24`), **Audio Bitrate** (`Auto`, `192k`–`48k`, or `Mute` to allocate 100% of the target size to video), **CPU Threads**, and **CPU Utilization** (`Balanced`, `Max Speed`, `Eco / Cool` with Windows process priority management).
+  - **Live Telemetry & Optimistic Progress:** Tracks frame-based Pass 1 progress (fixing `0%` stalls in VP9 analysis), weights Pass 1/Pass 2 realistically, and displays live encoding speed (`x`), ETA, and smooth optimistic progress during encoder warmup.
   - **Broad Cross-Platform Playback Hardening:** Automatically enforces even dimensions, square pixel aspect ratio (`setsar=1`), 8-bit `yuv420p` H.264 High profile (or `hvc1`-tagged HEVC), stereo 48 kHz AAC/Opus audio, `+faststart` streaming headers (MP4/MOV), and safe stream mapping that strips embedded cover art, subtitles, and QuickTime timecode tracks.
   - **Resilient Probing & Encoding:** Handles rotated mobile clips, headerless WebM/MKV durations (packet-count fallback), Unicode paths on Windows, and automatically falls back from GPU (`NVENC`, `AMF`, `QSV`) to 2-pass CPU (`libx264`/`libx265`) if a hardware encoder fails on an unusual input.
   - **Auto-Bootstrap on Windows:** Automatically downloads and extracts static `ffmpeg.exe` and `ffprobe.exe` into `tools/ffmpeg/` on first launch if FFmpeg is not installed.
@@ -57,7 +59,7 @@ media-utilities/
 │   │   └── remover.py              # Direct ONNX inference & lazy rembg alpha matting
 │   ├── compress_video/
 │   │   ├── __init__.py
-│   │   └── compress.py             # Multi-format target-size compressor (MP4/MKV/MOV/WEBM)
+│   │   └── compress.py             # Multi-format compressor (MP4/MKV/MOV/WEBM) + VP9 mt
 │   └── pdf_tools/
 │       ├── __init__.py
 │       └── pdf_ops.py              # Merge, ZIP split/images, images->PDF, PDF<->DOCX
@@ -65,7 +67,7 @@ media-utilities/
 │   ├── panels/
 │   │   ├── __init__.py
 │   │   ├── bg_panel.py             # Remove BG panel (checkerboard preview & clipboard)
-│   │   ├── compress_panel.py       # Compress Video panel (formats, FPS, audio & batching)
+│   │   ├── compress_panel.py       # Compress Video panel (adaptive presets, formats & CPU)
 │   │   └── pdf_panel.py            # PDF Tools panel (thumbnails, zoom & PDF<->DOCX)
 │   ├── __init__.py
 │   ├── config_store.py             # Frozen-safe paths & config.json profile store
@@ -137,8 +139,8 @@ This automatically stamps `shared/_version.py` from the latest Git tag (or `-Ver
 Push a semantic version tag and GitHub Actions (`.github/workflows/release.yml`) automatically stamps the version, builds the Windows `.exe` + ZIP + `.sha256`, and creates a **Draft Release** ready for review:
 
 ```bash
-git tag -a v1.0.7 -m "Release v1.0.7"
-git push origin v1.0.7
+git tag -a v1.1.0 -m "Release v1.1.0"
+git push origin v1.1.0
 ```
 
 ## CLI & Python Module Usage
@@ -146,14 +148,14 @@ git push origin v1.0.7
 ### Command-Line Video Compression
 
 ```bash
-# Compress a video to ~25 MB MP4 using default CPU settings
+# Compress a video to ~25 MB MP4 using Balanced CPU utilization
 python -m builders.compress_video.compress input.mp4 25
 
 # Compress to WebM (VP9 + Opus), cap at 30 fps and 720p, with muted audio
 python -m builders.compress_video.compress input.mp4 15 --format webm --max-height 720 --max-fps 30 --mute
 
-# Compress to MKV with GPU acceleration and HEVC
-python -m builders.compress_video.compress input.mp4 50 --format mkv --gpu --hevc
+# Compress to MKV with GPU acceleration, HEVC, and Max Speed priority
+python -m builders.compress_video.compress input.mp4 50 --format mkv --gpu --hevc --utilization "Max Speed"
 ```
 
 ### Python API
@@ -171,7 +173,7 @@ from builders.pdf_tools.pdf_ops import (
     split_pdf_to_individual_pdfs,
 )
 
-compress_to_target_size("sample.mp4", target_mb=25, output_format="mp4", max_fps=30, use_gpu=True)
+compress_to_target_size("sample.mp4", target_mb=25, output_format="mp4", max_fps=30, utilization="Balanced", use_gpu=True)
 remove_image_background("portrait.jpg", model="u2netp", force=True)
 merge_pdfs(["doc1.pdf", "doc2.pdf"], force=True)
 split_extract_pdf("report.pdf", page_ranges="1-2, 5", force=True)
