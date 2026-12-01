@@ -35,7 +35,7 @@ Write-Host "Building dist\MediaUtilities\MediaUtilities.exe ..." -ForegroundColo
     --collect-data customtkinter `
     --collect-all tkinterdnd2 `
     --collect-data rembg `
-    --collect-submodules onnxruntime `
+    --collect-all onnxruntime `
     gui.py
 
 $distDir = Join-Path $PSScriptRoot "dist\MediaUtilities"

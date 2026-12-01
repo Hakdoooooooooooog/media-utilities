@@ -153,7 +153,8 @@ utilities/
 
 6. **Optional Windows integration & portable `.exe` build:**
    - **Send To menu:** Copy `SendTo_MediaUtilities.bat` (or a shortcut to it) into `shell:sendto` (update `REPO_DIR` if using a shortcut outside the repo) to send files directly from Explorer.
-   - **Portable `.exe`:** Run `.\build_exe.ps1` (or `.\build_exe.ps1 -Zip`) from PowerShell to build `dist\MediaUtilities\MediaUtilities.exe` with PyInstaller.
+   - **Portable `.exe`:** From PowerShell, run `.\build_exe.ps1` (or `.\build_exe.ps1 -Zip`). From Git Bash / UCRT64, run `powershell -ExecutionPolicy Bypass -File ./build_exe.ps1` (add `-Zip` to also create `dist\MediaUtilities-win64.zip`).
+   - **GitHub Actions CI/CD:** Pushing to `main` or opening a PR builds `MediaUtilities-win64.zip` + `.sha256` as a workflow artifact via [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml). Pushing a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) publishes them to a GitHub Release.
 
 ## Sample Usage
 
