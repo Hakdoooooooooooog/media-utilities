@@ -4,6 +4,33 @@ import tempfile
 
 SUPPORTED_PDF_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
 PDF_MODES = ["Merge PDFs", "Split / Extract Pages", "Images to PDF"]
+EXTRACT_FORMATS = ["1 PDF", "Split PDFs", "PNG", "JPG"]
+EXTRACT_DPI_OPTIONS = ["150", "200", "300"]
+
+
+def get_pdf_page_count(input_path: str) -> int:
+    """Returns the number of pages in a PDF file."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(os.path.abspath(input_path))
+    return len(reader.pages)
+
+
+def format_page_ranges(indices: list[int]) -> str:
+    """Compresses sorted 0-based page indices into a compact 1-based range string."""
+    unique = sorted(set(i for i in indices if i >= 0))
+    if not unique:
+        return ""
+    ranges: list[str] = []
+    start = prev = unique[0]
+    for idx in unique[1:]:
+        if idx == prev + 1:
+            prev = idx
+        else:
+            ranges.append(f"{start + 1}-{prev + 1}" if start != prev else str(start + 1))
+            start = prev = idx
+    ranges.append(f"{start + 1}-{prev + 1}" if start != prev else str(start + 1))
+    return ", ".join(ranges)
 
 
 def parse_page_ranges(range_expr: str, total_pages: int) -> list[int]:
@@ -54,24 +81,42 @@ def parse_page_ranges(range_expr: str, total_pages: int) -> list[int]:
     return indices
 
 
+def _sanitize_range_tag(page_ranges: str | None) -> str:
+    if not page_ranges:
+        return ""
+    cleaned = page_ranges.strip().replace(" ", "").replace(",", "_")
+    safe = "".join(ch for ch in cleaned if ch.isdigit() or ch in ("-", "_"))
+    return f"_p{safe}" if safe else ""
+
+
 def build_pdf_output_path(
     mode: str,
     input_paths: list[str],
     output_path: str | None,
     output_dir: str,
+    extract_format: str = "1 PDF",
+    page_ranges: str | None = None,
 ) -> str:
-    """Returns explicit output PDF path or a sensible default in <output_dir>/."""
+    """Returns explicit output path or a distinct per-format folder/file default in <output_dir>/."""
+    first_stem = os.path.splitext(os.path.basename(input_paths[0]))[0] if input_paths else "document"
+
+    # Multi-file outputs live in format-specific subfolders so modes never collide
+    if mode == "Split / Extract Pages" and extract_format in ("Split PDFs", "PNG", "JPG"):
+        if output_path:
+            return os.path.abspath(output_path)
+        suffix_map = {"Split PDFs": "_split_pdfs", "PNG": "_png", "JPG": "_jpg"}
+        return os.path.abspath(os.path.join(output_dir, f"{first_stem}{suffix_map[extract_format]}"))
+
     if output_path:
         base, ext = os.path.splitext(os.path.abspath(output_path))
         return f"{base}{ext.lower() or '.pdf'}"
 
     os.makedirs(output_dir, exist_ok=True)
-    first_stem = os.path.splitext(os.path.basename(input_paths[0]))[0] if input_paths else "document"
-
     if mode == "Merge PDFs":
         filename = f"{first_stem}_merged.pdf"
     elif mode == "Split / Extract Pages":
-        filename = f"{first_stem}_extracted.pdf"
+        range_tag = _sanitize_range_tag(page_ranges)
+        filename = f"{first_stem}{range_tag or '_extracted'}.pdf"
     else:
         filename = f"{first_stem}_images.pdf"
 
@@ -117,7 +162,7 @@ def merge_pdfs(
 
     if os.path.exists(output_abs) and not force:
         raise FileExistsError(
-            f"Output already exists: '{output_abs}'. Enable Force Overwrite to replace."
+            f"Output already exists: '{output_abs}'. Enable Overwrite to replace."
         )
 
     from pypdf import PdfReader, PdfWriter
@@ -155,20 +200,20 @@ def split_extract_pdf(
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
 ) -> str:
-    """Extracts specified 1-based page numbers/ranges into a new PDF."""
+    """Extracts specified 1-based page numbers/ranges into a single new PDF."""
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"PDF not found: {input_path}")
     if os.path.splitext(input_abs)[1].lower() != ".pdf":
         raise ValueError("Input must be a .pdf file.")
 
-    output_abs = build_pdf_output_path("Split / Extract Pages", [input_abs], output_path, output_dir)
+    output_abs = build_pdf_output_path("Split / Extract Pages", [input_abs], output_path, output_dir, "1 PDF")
     if os.path.normcase(input_abs) == os.path.normcase(output_abs):
         raise ValueError("Output path cannot match the input file.")
 
     if os.path.exists(output_abs) and not force:
         raise FileExistsError(
-            f"Output already exists: '{output_abs}'. Enable Force Overwrite to replace."
+            f"Output already exists: '{output_abs}'. Enable Overwrite to replace."
         )
 
     from pypdf import PdfReader, PdfWriter
@@ -199,6 +244,148 @@ def split_extract_pdf(
     return output_abs
 
 
+def split_pdf_to_individual_pdfs(
+    input_path: str,
+    page_ranges: str,
+    output_dir: str = "pdf_out",
+    force: bool = False,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> list[str]:
+    """Splits each selected 1-based page into its own standalone PDF inside output_dir."""
+    input_abs = os.path.abspath(input_path)
+    if not os.path.isfile(input_abs):
+        raise FileNotFoundError(f"PDF not found: {input_path}")
+    if os.path.splitext(input_abs)[1].lower() != ".pdf":
+        raise ValueError("Input must be a .pdf file.")
+
+    from pypdf import PdfReader, PdfWriter
+
+    if progress_callback is not None:
+        progress_callback("Reading PDF...", 0.1)
+
+    reader = PdfReader(input_abs)
+    total_pages = len(reader.pages)
+    selected_indices = parse_page_ranges(page_ranges, total_pages)
+    pad = max(2, len(str(total_pages)))
+
+    dest_dir = os.path.abspath(output_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+    saved_paths: list[str] = []
+    total_sel = len(selected_indices)
+
+    for i, page_idx in enumerate(selected_indices, start=1):
+        page_num = page_idx + 1
+        out_file = os.path.join(dest_dir, f"page_{page_num:0{pad}d}.pdf")
+        if os.path.exists(out_file) and not force:
+            raise FileExistsError(
+                f"Output already exists: '{out_file}'. Enable Overwrite to replace."
+            )
+
+        if progress_callback is not None:
+            progress_callback(f"Splitting page {page_num} ({i}/{total_sel})...", 0.1 + 0.85 * (i / total_sel))
+
+        writer = PdfWriter()
+        writer.add_page(reader.pages[page_idx])
+        _atomic_write_pdf(writer, out_file)
+        saved_paths.append(out_file)
+
+    if progress_callback is not None:
+        progress_callback("Completed", 1.0)
+
+    print(f"Split {len(saved_paths)} page(s) into individual PDFs -> '{dest_dir}'")
+    return saved_paths
+
+
+def pdf_to_images(
+    input_path: str,
+    page_ranges: str,
+    output_dir: str = "pdf_out",
+    image_format: str = "PNG",
+    dpi: int = 200,
+    force: bool = False,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> list[str]:
+    """Renders selected 1-based PDF pages to PNG or JPG images inside output_dir."""
+    input_abs = os.path.abspath(input_path)
+    if not os.path.isfile(input_abs):
+        raise FileNotFoundError(f"PDF not found: {input_path}")
+    if os.path.splitext(input_abs)[1].lower() != ".pdf":
+        raise ValueError("Input must be a .pdf file.")
+
+    fmt_upper = image_format.strip().upper()
+    if fmt_upper not in ("PNG", "JPG", "JPEG"):
+        raise ValueError(f"Unsupported image format '{image_format}'. Choose PNG or JPG.")
+    ext = ".jpg" if fmt_upper in ("JPG", "JPEG") else ".png"
+    pil_fmt = "JPEG" if ext == ".jpg" else "PNG"
+
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as exc:
+        raise RuntimeError(
+            "PDF-to-Image extraction requires 'pypdfium2'. Install with: uv pip install pypdfium2"
+        ) from exc
+
+    dest_dir = os.path.abspath(output_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    if progress_callback is not None:
+        progress_callback("Opening PDF...", 0.1)
+
+    doc = pdfium.PdfDocument(input_abs)
+    saved_paths: list[str] = []
+    try:
+        total_pages = len(doc)
+        selected_indices = parse_page_ranges(page_ranges, total_pages)
+        pad = max(2, len(str(total_pages)))
+        scale = max(float(dpi), 72.0) / 72.0
+        total_sel = len(selected_indices)
+
+        for i, page_idx in enumerate(selected_indices, start=1):
+            page_num = page_idx + 1
+            out_file = os.path.join(dest_dir, f"page_{page_num:0{pad}d}{ext}")
+            if os.path.exists(out_file) and not force:
+                raise FileExistsError(
+                    f"Output already exists: '{out_file}'. Enable Overwrite to replace."
+                )
+
+            if progress_callback is not None:
+                progress_callback(
+                    f"Rendering page {page_num} ({i}/{total_sel})...",
+                    0.1 + 0.85 * ((i - 1) / total_sel),
+                )
+
+            page = doc[page_idx]
+            bitmap = page.render(scale=scale)
+            pil_img = bitmap.to_pil()
+            try:
+                fd, temp_path = tempfile.mkstemp(suffix=ext, dir=dest_dir)
+                os.close(fd)
+                try:
+                    if pil_fmt == "JPEG":
+                        pil_img.convert("RGB").save(temp_path, format="JPEG", quality=92)
+                    else:
+                        pil_img.save(temp_path, format="PNG")
+                    os.replace(temp_path, out_file)
+                except BaseException:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                    raise
+            finally:
+                pil_img.close()
+                bitmap.close()
+                page.close()
+
+            saved_paths.append(out_file)
+    finally:
+        doc.close()
+
+    if progress_callback is not None:
+        progress_callback("Completed", 1.0)
+
+    print(f"Rendered {len(saved_paths)} page(s) as {fmt_upper} ({dpi} DPI) -> '{dest_dir}'")
+    return saved_paths
+
+
 def images_to_pdf(
     image_paths: list[str],
     output_path: str | None = None,
@@ -221,7 +408,7 @@ def images_to_pdf(
     output_abs = build_pdf_output_path("Images to PDF", abs_images, output_path, output_dir)
     if os.path.exists(output_abs) and not force:
         raise FileExistsError(
-            f"Output already exists: '{output_abs}'. Enable Force Overwrite to replace."
+            f"Output already exists: '{output_abs}'. Enable Overwrite to replace."
         )
 
     from PIL import Image, ImageOps

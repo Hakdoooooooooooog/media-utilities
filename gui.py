@@ -18,7 +18,7 @@ except ImportError:
 
 from builders.bg_remove.remover import remove_image_background
 from builders.compress_video.compress import compress_to_target_size, find_binary
-from builders.pdf_tools.pdf_ops import images_to_pdf, merge_pdfs, split_extract_pdf
+from builders.pdf_tools.pdf_ops import images_to_pdf, merge_pdfs, pdf_to_images, split_extract_pdf, split_pdf_to_individual_pdfs
 from shared.config_store import BASE_DIR, FFMPEG_DIR, load_config_store, normalize_settings, save_config_store
 from shared.job_footer import JobActionBar, JobFooter, JobStatusBar
 from shared.panels.bg_panel import RemoveBgPanel
@@ -118,7 +118,7 @@ _BaseCTk = (
 )
 
 
-class MediaUtilitiesGUI(_BaseCTk):  # type: ignore[reportGeneralTypeIssues]
+class MediaUtilitiesGUI(_BaseCTk):
     def __init__(self, initial_files: list[str] | None = None):
         super().__init__()
         if _HAS_DND and TkinterDnD is not None:
@@ -130,7 +130,7 @@ class MediaUtilitiesGUI(_BaseCTk):  # type: ignore[reportGeneralTypeIssues]
             self.TkdndVersion = None
 
         self.title("Media Utilities")
-        self.geometry("1280x720")
+        self.geometry("760x475")
         self.minsize(680, 420)
         self.configure(fg_color=APP_BG)
 
@@ -630,6 +630,8 @@ class MediaUtilitiesGUI(_BaseCTk):  # type: ignore[reportGeneralTypeIssues]
                 result = fn()
                 if isinstance(result, str) and os.path.isfile(result):
                     self._last_output_path = result
+                elif isinstance(result, list) and result and isinstance(result[0], str) and os.path.isfile(result[0]):
+                    self._last_output_path = result[0]
                 out_s.flush()
                 err_s.flush()
                 if cancel_event.is_set():
@@ -768,7 +770,7 @@ class MediaUtilitiesGUI(_BaseCTk):  # type: ignore[reportGeneralTypeIssues]
             params = self.pdf_panel.get_job_params()
             if not params:
                 return
-            mode, files, out_p, ranges, force = params
+            mode, files, out_p, ranges, force, extract_fmt, dpi = params
             out_dir = self.pdf_panel.last_dir
             self.footer.append_log(f"PDF Tools -> {mode} ({len(files)} file(s))", "INFO")
             if mode == "Merge PDFs":
@@ -776,11 +778,26 @@ class MediaUtilitiesGUI(_BaseCTk):  # type: ignore[reportGeneralTypeIssues]
                     lambda: merge_pdfs(files, out_p, out_dir, force, self.footer.update_progress)
                 )
             elif mode == "Split / Extract Pages":
-                self._run_in_thread(
-                    lambda: split_extract_pdf(
-                        files[0], ranges, out_p, out_dir, force, self.footer.update_progress
+                if extract_fmt in ("PNG", "JPG"):
+                    target_dir = out_p or out_dir
+                    self._run_in_thread(
+                        lambda: pdf_to_images(
+                            files[0], ranges, target_dir, extract_fmt, dpi, force, self.footer.update_progress
+                        )
                     )
-                )
+                elif extract_fmt == "Split PDFs":
+                    target_dir = out_p or out_dir
+                    self._run_in_thread(
+                        lambda: split_pdf_to_individual_pdfs(
+                            files[0], ranges, target_dir, force, self.footer.update_progress
+                        )
+                    )
+                else:
+                    self._run_in_thread(
+                        lambda: split_extract_pdf(
+                            files[0], ranges, out_p, out_dir, force, self.footer.update_progress
+                        )
+                    )
             else:
                 self._run_in_thread(
                     lambda: images_to_pdf(files, out_p, out_dir, force, self.footer.update_progress)

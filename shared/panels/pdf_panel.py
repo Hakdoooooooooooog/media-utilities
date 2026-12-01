@@ -1,27 +1,45 @@
 from collections.abc import Callable
 import os
+import threading
 import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
+from PIL import Image
 
-from builders.pdf_tools.pdf_ops import PDF_MODES, build_pdf_output_path, parse_page_ranges
+from builders.pdf_tools.pdf_ops import (
+    EXTRACT_DPI_OPTIONS,
+    EXTRACT_FORMATS,
+    PDF_MODES,
+    build_pdf_output_path,
+    format_page_ranges,
+    get_pdf_page_count,
+    parse_page_ranges,
+)
+from shared.pdf_preview_modal import PdfPagePreviewModal
 from shared.quick_io import IMAGE_EXTS, PDF_EXTS
 from shared.ui_styles import (
     BORDER_SUBTLE,
     DEFAULT_ACCENT,
     DEFAULT_ACCENT_HOVER,
     ENTRY_STYLE,
+    ERR_TEXT,
     FONT_MICRO,
     FONT_SECTION,
     FONT_SMALL,
+    GHOST_BTN_STYLE,
     INPUT_BG,
+    MENU_STYLE,
     SMALL_BTN_STYLE,
     SURFACE_ALT,
+    SURFACE_BG,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     make_card,
 )
+
+MAX_THUMBNAIL_PAGES = 40
+THUMB_BOX = (84, 112)
 
 
 class PdfToolsPanel(ctk.CTkFrame):
@@ -45,9 +63,18 @@ class PdfToolsPanel(ctk.CTkFrame):
         self.files: list[str] = []
         self._custom_output = False
         self._suppress = False
+        self._syncing_pages = False
+        self._detected_pages: int = 0
+        self._page_vars: list[tk.BooleanVar] = []
+        self._page_cards: list[ctk.CTkFrame] = []
+        self._thumb_refs: list[ctk.CTkImage | None] = []
+        self._thumb_gen_id = 0
+        self._preview_modal: PdfPagePreviewModal | None = None
 
         self.mode_var = tk.StringVar(value="Merge PDFs")
-        self.ranges_var = tk.StringVar(value="1-3")
+        self.ranges_var = tk.StringVar(value="")
+        self.extract_fmt_var = tk.StringVar(value="PNG")
+        self.dpi_var = tk.StringVar(value="200")
         self.output_var = tk.StringVar()
         self.force_var = tk.BooleanVar(value=False)
 
@@ -55,8 +82,14 @@ class PdfToolsPanel(ctk.CTkFrame):
         self._bind_traces()
         self.sync_mode_ui()
 
+    def _is_multi_output(self) -> bool:
+        return (
+            self.mode_var.get() == "Split / Extract Pages"
+            and self.extract_fmt_var.get() in ("Split PDFs", "PNG", "JPG")
+        )
+
     def _build(self):
-        # 1. Segmented Operation & Page Range Card
+        # 1. Segmented Operation & Extract Format Card
         opts_card = make_card(self, pady=(0, 10))
         top = ctk.CTkFrame(opts_card, fg_color="transparent")
         top.pack(fill="x", padx=14, pady=10)
@@ -79,21 +112,46 @@ class PdfToolsPanel(ctk.CTkFrame):
         self.mode_seg.pack(side="left")
         self._add_tooltip(
             self.mode_seg,
-            "Combine multiple PDFs, extract specific pages, or build a PDF from images.",
+            "Combine multiple PDFs, extract/split pages to PDF or images, or build a PDF from images.",
         )
 
-        self.range_box = ctk.CTkFrame(top, fg_color="transparent")
+        # Extract format & DPI controls (shown only in Split / Extract Pages mode)
+        self.extract_opts_box = ctk.CTkFrame(top, fg_color="transparent")
         ctk.CTkLabel(
-            self.range_box, text="Pages:", font=FONT_SMALL, text_color=TEXT_SECONDARY
+            self.extract_opts_box, text="As:", font=FONT_SMALL, text_color=TEXT_SECONDARY
         ).pack(side="left", padx=(0, 6))
-        self.range_entry = ctk.CTkEntry(
-            self.range_box, textvariable=self.ranges_var, placeholder_text="1-3, 5, 8-10",
-            width=155, **ENTRY_STYLE,
+        self.fmt_seg = ctk.CTkSegmentedButton(
+            self.extract_opts_box,
+            values=EXTRACT_FORMATS,
+            variable=self.extract_fmt_var,
+            command=self._on_extract_fmt_changed,
+            height=28,
+            font=FONT_MICRO,
+            fg_color=INPUT_BG,
+            unselected_color=INPUT_BG,
+            unselected_hover_color=SURFACE_ALT,
+            selected_color=DEFAULT_ACCENT,
+            selected_hover_color=DEFAULT_ACCENT_HOVER,
+            text_color=TEXT_PRIMARY,
+            corner_radius=6,
         )
-        self.range_entry.pack(side="left")
-        self._add_tooltip(self.range_entry, "1-based page numbers or ranges separated by commas.")
+        self.fmt_seg.pack(side="left")
+        self._add_tooltip(
+            self.fmt_seg,
+            "1 PDF: combine selected pages • Split PDFs: 1 PDF per page • PNG/JPG: render pages as images.",
+        )
 
-        # 2. Queue & Output Card
+        self.dpi_menu = ctk.CTkOptionMenu(
+            self.extract_opts_box,
+            values=[f"{d} DPI" for d in EXTRACT_DPI_OPTIONS],
+            width=82,
+            command=self._on_dpi_changed,
+            **{**MENU_STYLE, "height": 28},
+        )
+        self.dpi_menu.set("200 DPI")
+        self._add_tooltip(self.dpi_menu, "Render resolution for exported PNG/JPG images.")
+
+        # 2. Queue, Interactive Page Thumbnails & Output Card
         files_card = make_card(self, pady=(0, 4))
 
         hdr = ctk.CTkFrame(files_card, fg_color="transparent")
@@ -152,7 +210,7 @@ class PdfToolsPanel(ctk.CTkFrame):
 
         self.listbox = tk.Listbox(
             list_wrap,
-            height=4,
+            height=2,
             bg=INPUT_BG,
             fg="#cbd5e1",
             selectbackground=DEFAULT_ACCENT,
@@ -162,7 +220,7 @@ class PdfToolsPanel(ctk.CTkFrame):
             highlightthickness=0,
             font=("Consolas", 10),
         )
-        self.listbox.pack(fill="x", padx=8, pady=6)
+        self.listbox.pack(fill="x", padx=8, pady=5)
         self.listbox.bind("<<ListboxSelect>>", lambda _e: self._on_selection_changed())
         self.listbox.bind("<Delete>", lambda _e: self._remove_selected())
         self.listbox.bind("<BackSpace>", lambda _e: self._remove_selected())
@@ -178,14 +236,63 @@ class PdfToolsPanel(ctk.CTkFrame):
             justify="left",
             wraplength=680,
         )
-        self.detail_label.pack(fill="x", padx=14, pady=(0, 10))
+        self.detail_label.pack(fill="x", padx=14, pady=(0, 8))
 
+        # Interactive Page Checker + Thumbnail Preview Strip
+        self.page_picker_frame = ctk.CTkFrame(
+            files_card, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
+        )
+        picker_hdr = ctk.CTkFrame(self.page_picker_frame, fg_color="transparent")
+        picker_hdr.pack(fill="x", padx=10, pady=(8, 4))
+
+        ctk.CTkLabel(picker_hdr, text="Pages:", font=FONT_SMALL, text_color=TEXT_SECONDARY).pack(side="left", padx=(0, 6))
+        self.range_entry = ctk.CTkEntry(
+            picker_hdr, textvariable=self.ranges_var, placeholder_text="e.g. 1-3, 5",
+            width=145, **{**ENTRY_STYLE, "height": 28},
+        )
+        self.range_entry.pack(side="left", padx=(0, 6))
+        self._add_tooltip(self.range_entry, "Auto-detected page range. Edit manually or toggle thumbnails below.")
+
+        for label, kind in (("All", "all"), ("None", "none"), ("Odd", "odd"), ("Even", "even")):
+            ctk.CTkButton(
+                picker_hdr, text=label, width=40, command=lambda k=kind: self._quick_select_pages(k), **GHOST_BTN_STYLE
+            ).pack(side="left", padx=(0, 2))
+
+        self.inspect_btn = ctk.CTkButton(
+            picker_hdr,
+            text="Zoom Preview",
+            width=96,
+            state="disabled",
+            command=lambda: self._open_page_inspector(0),
+            **SMALL_BTN_STYLE,
+        )
+        self.inspect_btn.pack(side="right", padx=(8, 0))
+        self._add_tooltip(self.inspect_btn, "Open full-size zoomable PDF page inspector (or click any thumbnail).")
+
+        self.page_status_lbl = ctk.CTkLabel(
+            picker_hdr, text="", font=FONT_MICRO, text_color="#60a5fa", anchor="e"
+        )
+        self.page_status_lbl.pack(side="right")
+
+        self.thumb_strip = ctk.CTkScrollableFrame(
+            self.page_picker_frame,
+            orientation="horizontal",
+            height=158,
+            fg_color="transparent",
+            scrollbar_button_color="#262e3a",
+            scrollbar_button_hover_color="#374254",
+        )
+        self.thumb_strip.pack(fill="x", padx=6, pady=(2, 6))
+
+        # Output row
         out_hdr = ctk.CTkFrame(files_card, fg_color="transparent")
         out_hdr.pack(fill="x", padx=14, pady=(0, 4))
-        ctk.CTkLabel(out_hdr, text="Output PDF", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w").pack(side="left")
-        ctk.CTkLabel(out_hdr, text="defaults to pdf_out/<name>.pdf", font=FONT_MICRO, text_color=TEXT_MUTED).pack(
-            side="left", padx=(8, 0)
+        self.out_lbl = ctk.CTkLabel(out_hdr, text="Output PDF", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w")
+        self.out_lbl.pack(side="left")
+        self.out_hint_lbl = ctk.CTkLabel(
+            out_hdr, text="defaults to pdf_out/<name>.pdf", font=FONT_MICRO, text_color=TEXT_MUTED
         )
+        self.out_hint_lbl.pack(side="left", padx=(8, 0))
 
         out_row = ctk.CTkFrame(files_card, fg_color="transparent")
         out_row.pack(fill="x", padx=14, pady=(0, 10))
@@ -196,24 +303,320 @@ class PdfToolsPanel(ctk.CTkFrame):
         out_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         out_entry.bind("<KeyRelease>", self._on_manual_output)
 
-        ctk.CTkButton(
+        self.browse_out_btn = ctk.CTkButton(
             out_row, text="Save As", width=92, height=32, corner_radius=7,
             fg_color=SURFACE_ALT, hover_color="#28313e", border_width=1, border_color=BORDER_SUBTLE,
             command=self._browse_output,
-        ).pack(side="right")
+        )
+        self.browse_out_btn.pack(side="right")
 
         bot = ctk.CTkFrame(files_card, fg_color="transparent")
         bot.pack(fill="x", padx=14, pady=(0, 12))
         chk = ctk.CTkCheckBox(
-            bot, text="Overwrite existing file", variable=self.force_var, command=self._on_change
+            bot, text="Overwrite existing file(s)", variable=self.force_var, command=self._on_change
         )
         chk.pack(side="left")
-        self._add_tooltip(chk, "Replace the destination PDF if a file with that name already exists.")
+        self._add_tooltip(chk, "Replace existing destination file(s) if they already exist.")
 
     def _bind_traces(self):
-        for v in (self.mode_var, self.ranges_var, self.force_var, self.output_var):
+        for v in (self.mode_var, self.ranges_var, self.extract_fmt_var, self.dpi_var, self.force_var, self.output_var):
             v.trace_add("write", lambda *_a: self._on_change())
-        self.ranges_var.trace_add("write", lambda *_a: self.refresh_details())
+        self.ranges_var.trace_add("write", lambda *_a: self._on_range_text_edited())
+
+    def _on_dpi_changed(self, value: str):
+        self.dpi_var.set(value.split()[0])
+
+    def _on_extract_fmt_changed(self, _fmt: str):
+        self._custom_output = False
+        self.sync_mode_ui()
+        self._on_change()
+
+    def _is_page_currently_selected(self, page_idx: int) -> bool:
+        if page_idx < len(self._page_vars):
+            return bool(self._page_vars[page_idx].get())
+        try:
+            return page_idx in parse_page_ranges(self.ranges_var.get(), self._detected_pages)
+        except ValueError:
+            return False
+
+    def _set_page_selected_from_modal(self, page_idx: int, selected: bool):
+        if page_idx < len(self._page_vars):
+            self._page_vars[page_idx].set(selected)
+            self._on_checkbox_toggled()
+            return
+        try:
+            current = set(parse_page_ranges(self.ranges_var.get(), self._detected_pages))
+        except ValueError:
+            current = set()
+        if selected:
+            current.add(page_idx)
+        else:
+            current.discard(page_idx)
+        self._syncing_pages = True
+        try:
+            self.ranges_var.set(format_page_ranges(sorted(current)))
+        finally:
+            self._syncing_pages = False
+        self._sync_checks_from_range_text()
+        if self.files and not self._custom_output and self.extract_fmt_var.get() == "1 PDF":
+            self.output_var.set(self.default_output_for(self.files))
+        self.refresh_details()
+
+    def _open_page_inspector(self, page_idx: int = 0):
+        if not self.files or not os.path.isfile(self.files[0]):
+            return
+        if self._preview_modal is not None and self._preview_modal.winfo_exists():
+            try:
+                self._preview_modal.destroy()
+            except Exception:
+                pass
+        try:
+            self._preview_modal = PdfPagePreviewModal(
+                self.winfo_toplevel(),
+                self.files[0],
+                initial_page=page_idx,
+                is_page_selected=self._is_page_currently_selected,
+                on_toggle_page=self._set_page_selected_from_modal,
+            )
+            self._preview_modal.lift()
+            self._preview_modal.focus_force()
+        except Exception as exc:
+            self._log(f"Could not open PDF preview: {exc}", "ERR")
+
+    def _update_card_borders(self):
+        for idx, card in enumerate(self._page_cards):
+            selected = self._page_vars[idx].get() if idx < len(self._page_vars) else False
+            card.configure(border_color=DEFAULT_ACCENT if selected else BORDER_SUBTLE)
+
+    def _rebuild_page_checkboxes(self, total_pages: int, auto_select_all: bool = True, pdf_path: str | None = None):
+        self._thumb_gen_id += 1
+        gen_id = self._thumb_gen_id
+
+        for child in self.thumb_strip.winfo_children():
+            child.destroy()
+        self._page_vars.clear()
+        self._page_cards.clear()
+        self._thumb_refs.clear()
+        self._detected_pages = total_pages
+        self.inspect_btn.configure(state="normal" if (total_pages > 0 and pdf_path) else "disabled")
+
+        if total_pages <= 0:
+            ctk.CTkLabel(
+                self.thumb_strip,
+                text="Select a PDF to auto-detect pages and load thumbnails.",
+                font=FONT_MICRO,
+                text_color=TEXT_MUTED,
+            ).pack(side="left", padx=8, pady=48)
+            self.page_status_lbl.configure(text="")
+            return
+
+        if auto_select_all:
+            self._syncing_pages = True
+            try:
+                self.ranges_var.set(f"1-{total_pages}" if total_pages > 1 else "1")
+            finally:
+                self._syncing_pages = False
+
+        thumb_count = min(total_pages, MAX_THUMBNAIL_PAGES)
+        thumb_labels: list[ctk.CTkLabel] = []
+
+        for idx in range(thumb_count):
+            var = tk.BooleanVar(value=True)
+            self._page_vars.append(var)
+            self._thumb_refs.append(None)
+
+            card = ctk.CTkFrame(
+                self.thumb_strip,
+                fg_color=SURFACE_BG,
+                border_width=2,
+                border_color=DEFAULT_ACCENT,
+                corner_radius=8,
+            )
+            card.pack(side="left", padx=(4, 6), pady=4)
+            self._page_cards.append(card)
+
+            img_lbl = ctk.CTkLabel(
+                card,
+                text="...",
+                width=THUMB_BOX[0],
+                height=THUMB_BOX[1],
+                fg_color="#10141b",
+                text_color=TEXT_MUTED,
+                font=FONT_MICRO,
+                corner_radius=5,
+                cursor="hand2",
+            )
+            img_lbl.pack(padx=5, pady=(5, 3))
+            img_lbl.bind("<Button-1>", lambda _e, i=idx: self._open_page_inspector(i))
+            self._add_tooltip(img_lbl, f"Click to zoom & inspect Page {idx + 1}")
+            thumb_labels.append(img_lbl)
+
+            cb = ctk.CTkCheckBox(
+                card,
+                text=f"Pg {idx + 1}",
+                variable=var,
+                width=74,
+                checkbox_width=15,
+                checkbox_height=15,
+                font=FONT_MICRO,
+                command=self._on_checkbox_toggled,
+            )
+            cb.pack(padx=6, pady=(0, 5))
+
+        if total_pages > MAX_THUMBNAIL_PAGES:
+            note = ctk.CTkLabel(
+                self.thumb_strip,
+                text=f"+{total_pages - MAX_THUMBNAIL_PAGES} more\nUse Zoom Preview\nor range box",
+                font=FONT_MICRO,
+                text_color=TEXT_SECONDARY,
+                justify="center",
+            )
+            note.pack(side="left", padx=12)
+
+        self._sync_checks_from_range_text()
+
+        # Render thumbnails asynchronously via pypdfium2 so the UI stays snappy
+        if pdf_path and os.path.isfile(pdf_path):
+            def _render_thumbs():
+                try:
+                    import pypdfium2 as pdfium
+                except ImportError:
+                    return
+                doc = None
+                try:
+                    doc = pdfium.PdfDocument(pdf_path)
+                    w_max, h_max = THUMB_BOX
+                    for idx in range(min(len(doc), thumb_count)):
+                        if self._thumb_gen_id != gen_id:
+                            return
+                        page = doc[idx]
+                        try:
+                            pw, ph = page.get_size()
+                            scale = min((w_max * 2) / max(pw, 1.0), (h_max * 2) / max(ph, 1.0))
+                            bitmap = page.render(scale=max(scale, 0.2))
+                            try:
+                                pil_im = bitmap.to_pil().convert("RGB")
+                            finally:
+                                bitmap.close()
+                        finally:
+                            page.close()
+
+                        # Letterbox onto crisp card canvas preserving native page aspect ratio
+                        pil_im.thumbnail((w_max * 2, h_max * 2), Image.Resampling.LANCZOS)
+                        disp_w = max(1, pil_im.width // 2)
+                        disp_h = max(1, pil_im.height // 2)
+
+                        def _apply(i=idx, im=pil_im, dw=disp_w, dh=disp_h):
+                            if self._thumb_gen_id != gen_id or i >= len(thumb_labels):
+                                im.close()
+                                return
+                            ctk_im = ctk.CTkImage(light_image=im, dark_image=im, size=(dw, dh))
+                            self._thumb_refs[i] = ctk_im
+                            thumb_labels[i].configure(image=ctk_im, text="")
+
+                        self.after(0, _apply)
+                except Exception:
+                    pass
+                finally:
+                    if doc is not None:
+                        try:
+                            doc.close()
+                        except Exception:
+                            pass
+
+            threading.Thread(target=_render_thumbs, daemon=True).start()
+
+    def _on_checkbox_toggled(self):
+        if self._syncing_pages:
+            return
+        selected = [i for i, v in enumerate(self._page_vars) if v.get()]
+        self._syncing_pages = True
+        try:
+            self.ranges_var.set(format_page_ranges(selected))
+        finally:
+            self._syncing_pages = False
+        self._sync_checks_from_range_text()
+        if self.files and not self._custom_output and self.extract_fmt_var.get() == "1 PDF":
+            self.output_var.set(self.default_output_for(self.files))
+        self.refresh_details()
+
+    def _quick_select_pages(self, kind: str):
+        if self._detected_pages <= 0:
+            return
+        if kind == "all":
+            picked = list(range(self._detected_pages))
+        elif kind == "none":
+            picked = []
+        elif kind == "odd":
+            picked = [i for i in range(self._detected_pages) if (i + 1) % 2 == 1]
+        else:
+            picked = [i for i in range(self._detected_pages) if (i + 1) % 2 == 0]
+
+        self._syncing_pages = True
+        try:
+            self.ranges_var.set(format_page_ranges(picked))
+            picked_set = set(picked)
+            for idx, var in enumerate(self._page_vars):
+                var.set(idx in picked_set)
+        finally:
+            self._syncing_pages = False
+        self._sync_checks_from_range_text()
+        if self.files and not self._custom_output and self.extract_fmt_var.get() == "1 PDF":
+            self.output_var.set(self.default_output_for(self.files))
+        self.refresh_details()
+
+    def _on_range_text_edited(self):
+        if self._syncing_pages:
+            return
+        self._sync_checks_from_range_text()
+        if self.files and not self._custom_output and self.extract_fmt_var.get() == "1 PDF":
+            self.output_var.set(self.default_output_for(self.files))
+        self.refresh_details()
+
+    def _sync_checks_from_range_text(self):
+        if self._detected_pages <= 0:
+            self.page_status_lbl.configure(text="")
+            return
+        raw = self.ranges_var.get().strip()
+        if not raw:
+            self._syncing_pages = True
+            try:
+                for var in self._page_vars:
+                    var.set(False)
+            finally:
+                self._syncing_pages = False
+            self._update_card_borders()
+            self.page_status_lbl.configure(text=f"0 / {self._detected_pages} selected", text_color=ERR_TEXT)
+            return
+
+        try:
+            picked = set(parse_page_ranges(raw, self._detected_pages))
+            self._syncing_pages = True
+            try:
+                for idx, var in enumerate(self._page_vars):
+                    var.set(idx in picked)
+            finally:
+                self._syncing_pages = False
+            self._update_card_borders()
+            self.page_status_lbl.configure(
+                text=f"{len(picked)} / {self._detected_pages} selected", text_color="#60a5fa"
+            )
+        except ValueError as err:
+            self.page_status_lbl.configure(text=str(err), text_color=ERR_TEXT)
+
+    def _detect_and_load_source_pages(self):
+        if self.mode_var.get() != "Split / Extract Pages" or not self.files:
+            self._rebuild_page_checkboxes(0, auto_select_all=False)
+            return
+        target = self.files[0]
+        if os.path.isfile(target) and os.path.splitext(target)[1].lower() == ".pdf":
+            try:
+                count = get_pdf_page_count(target)
+                self._rebuild_page_checkboxes(count, auto_select_all=True, pdf_path=target)
+                return
+            except Exception:
+                pass
+        self._rebuild_page_checkboxes(0, auto_select_all=False)
 
     def load_files(self, paths: list[str], log_selection: bool = True):
         valid = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
@@ -244,6 +647,8 @@ class PdfToolsPanel(ctk.CTkFrame):
                     self._refresh_list(len(self.files) - len(pdfs))
                 else:
                     self.files = [pdfs[0]]
+                    self._custom_output = False
+                    self._detect_and_load_source_pages()
                     self._refresh_list(0)
             else:
                 self.files.extend(pdfs)
@@ -258,7 +663,8 @@ class PdfToolsPanel(ctk.CTkFrame):
         self._suppress = True
         try:
             self.mode_var.set(norm["pdf_mode"] if norm["pdf_mode"] in PDF_MODES else "Merge PDFs")
-            self.ranges_var.set(norm["pdf_page_ranges"])
+            if not self.files:
+                self.ranges_var.set(norm["pdf_page_ranges"])
             self.force_var.set(norm["pdf_force"])
             self.last_dir = norm["pdf_output_dir"]
             if self.files and not self._custom_output:
@@ -269,7 +675,14 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def collect_dict(self) -> dict:
         out_val = self.output_var.get().strip()
-        out_dir = os.path.dirname(os.path.abspath(out_val)) if out_val else self.last_dir
+        if out_val and self._is_multi_output():
+            out_dir = os.path.dirname(os.path.abspath(out_val)) or self.last_dir
+        elif out_val and os.path.isdir(out_val):
+            out_dir = os.path.abspath(out_val)
+        elif out_val:
+            out_dir = os.path.dirname(os.path.abspath(out_val))
+        else:
+            out_dir = self.last_dir
         return {
             "pdf_mode": self.mode_var.get(),
             "pdf_page_ranges": self.ranges_var.get().strip() or "1-3",
@@ -298,18 +711,40 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def sync_mode_ui(self):
         mode = self.mode_var.get()
-        if mode == "Split / Extract Pages":
-            self.range_box.pack(side="right")
+        is_extract = mode == "Split / Extract Pages"
+        fmt = self.extract_fmt_var.get()
+        is_img_extract = is_extract and fmt in ("PNG", "JPG")
+        is_multi = self._is_multi_output()
+
+        if is_extract:
+            self.extract_opts_box.pack(side="right")
+            if is_img_extract:
+                self.dpi_menu.pack(side="left", padx=(6, 0))
+            else:
+                self.dpi_menu.pack_forget()
+            self.page_picker_frame.pack(fill="x", padx=14, pady=(0, 10), after=self.detail_label)
             self.list_lbl.configure(text="Source PDF")
             self.add_btn.configure(text="Select PDF")
-        elif mode == "Images to PDF":
-            self.range_box.pack_forget()
-            self.list_lbl.configure(text="Input Images")
-            self.add_btn.configure(text="+ Add Images")
         else:
-            self.range_box.pack_forget()
-            self.list_lbl.configure(text="Input PDFs")
-            self.add_btn.configure(text="+ Add PDFs")
+            self.extract_opts_box.pack_forget()
+            self.page_picker_frame.pack_forget()
+            if mode == "Images to PDF":
+                self.list_lbl.configure(text="Input Images")
+                self.add_btn.configure(text="+ Add Images")
+            else:
+                self.list_lbl.configure(text="Input PDFs")
+                self.add_btn.configure(text="+ Add PDFs")
+
+        if is_multi:
+            ext = "pdf" if fmt == "Split PDFs" else fmt.lower()
+            folder_suffix = {"Split PDFs": "_split_pdfs", "PNG": "_png", "JPG": "_jpg"}[fmt]
+            self.out_lbl.configure(text="Output Folder")
+            self.out_hint_lbl.configure(text=f"creates <name>{folder_suffix}/page_01.{ext}")
+            self.browse_out_btn.configure(text="Folder")
+        else:
+            self.out_lbl.configure(text="Output PDF")
+            self.out_hint_lbl.configure(text="defaults to pdf_out/<name>.pdf")
+            self.browse_out_btn.configure(text="Save As")
 
         if self.files and not self._custom_output:
             self.output_var.set(self.default_output_for(self.files))
@@ -327,7 +762,7 @@ class PdfToolsPanel(ctk.CTkFrame):
 
         if not count:
             hint = (
-                "Drop a PDF or click 'Select PDF' to choose page ranges."
+                "Drop a PDF or click 'Select PDF' — pages & thumbnails load automatically."
                 if self.mode_var.get() == "Split / Extract Pages"
                 else "Drop files anywhere, paste with Ctrl+V, or use the add button above."
             )
@@ -342,19 +777,19 @@ class PdfToolsPanel(ctk.CTkFrame):
 
         if ext == ".pdf" and os.path.isfile(target):
             try:
-                from pypdf import PdfReader
-
-                reader = PdfReader(target)
-                pages = len(reader.pages)
+                pages = self._detected_pages if (self.mode_var.get() == "Split / Extract Pages" and self._detected_pages > 0) else get_pdf_page_count(target)
                 size_kb = os.path.getsize(target) / 1024
                 summary = f"Selected #{idx + 1}: {os.path.basename(target)}  •  {pages} page(s)  •  {size_kb:.1f} KB"
+                color = TEXT_SECONDARY
                 if self.mode_var.get() == "Split / Extract Pages":
                     try:
                         picked = parse_page_ranges(self.ranges_var.get(), pages)
-                        summary += f"  •  Extracting {len(picked)} page(s)"
+                        fmt = self.extract_fmt_var.get()
+                        summary += f"  •  Exporting {len(picked)} page(s) as {fmt}"
                     except ValueError as err:
                         summary += f"  •  {err}"
-                self.detail_label.configure(text=summary, text_color=TEXT_SECONDARY)
+                        color = ERR_TEXT
+                self.detail_label.configure(text=summary, text_color=color)
                 self._sync_action_buttons()
                 return
             except Exception:
@@ -374,6 +809,8 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def _on_mode_changed(self, _m: str):
         self.files.clear()
+        self._custom_output = False
+        self._rebuild_page_checkboxes(0, auto_select_all=False)
         self._refresh_list()
         self.sync_mode_ui()
         self._on_change()
@@ -395,8 +832,10 @@ class PdfToolsPanel(ctk.CTkFrame):
             )
             if p:
                 self.files = [p]
+                self._custom_output = False
+                self._detect_and_load_source_pages()
                 self._refresh_list(0)
-                self._log(f"Selected PDF: {os.path.basename(p)}", "INFO")
+                self._log(f"Selected PDF: {os.path.basename(p)} ({self._detected_pages} page(s))", "INFO")
         elif mode == "Images to PDF":
             ps = filedialog.askopenfilenames(
                 title="Select Images",
@@ -424,6 +863,8 @@ class PdfToolsPanel(ctk.CTkFrame):
         sel = self.listbox.curselection()
         idx = sel[0] if (sel and sel[0] < len(self.files)) else len(self.files) - 1
         removed = self.files.pop(idx)
+        if self.mode_var.get() == "Split / Extract Pages":
+            self._rebuild_page_checkboxes(0, auto_select_all=False)
         self._refresh_list(idx)
         self._log(f"Removed: {os.path.basename(removed)}", "INFO")
         if not self._custom_output:
@@ -443,20 +884,38 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def _clear(self):
         self.files.clear()
+        self._custom_output = False
+        self._rebuild_page_checkboxes(0, auto_select_all=False)
         self._refresh_list()
-        if not self._custom_output:
-            self.output_var.set("")
+        self.output_var.set("")
 
     def default_output_for(self, paths: list[str]) -> str:
         return build_pdf_output_path(
-            self.mode_var.get(), paths, None, os.path.abspath(self.last_dir or self.default_dir)
+            self.mode_var.get(),
+            paths,
+            None,
+            os.path.abspath(self.last_dir or self.default_dir),
+            extract_format=self.extract_fmt_var.get(),
+            page_ranges=self.ranges_var.get().strip(),
         )
 
     def _on_manual_output(self, _e=None):
-        self._custom_output = bool(self.output_var.get().strip())
+        val = self.output_var.get().strip()
+        default_val = self.default_output_for(self.files) if self.files else ""
+        self._custom_output = bool(val) and os.path.normcase(val) != os.path.normcase(default_val)
         self._on_change()
 
     def _browse_output(self):
+        if self._is_multi_output():
+            folder = filedialog.askdirectory(title="Select Output Folder", initialdir=self.last_dir)
+            if folder:
+                self.output_var.set(folder)
+                self.last_dir = os.path.abspath(folder)
+                self._custom_output = True
+                self._on_immediate_save()
+                self._log(f"Output Folder: {folder}", "INFO")
+            return
+
         cur = self.output_var.get().strip()
         if cur:
             init_dir, init_file = os.path.dirname(cur) or self.last_dir, os.path.basename(cur)
@@ -481,18 +940,44 @@ class PdfToolsPanel(ctk.CTkFrame):
             self._on_immediate_save()
             self._log(f"Output PDF: {path}", "INFO")
 
-    def get_job_params(self) -> tuple[str, list[str], str | None, str, bool] | None:
+    def get_job_params(self) -> tuple[str, list[str], str | None, str, bool, str, int] | None:
         from tkinter import messagebox
 
         if not self.files:
             messagebox.showerror("No Files Selected", "Add one or more input files first.")
             return None
+
+        mode = self.mode_var.get()
+        extract_fmt = self.extract_fmt_var.get()
+        ranges = self.ranges_var.get().strip()
+
+        if mode == "Split / Extract Pages" and self._detected_pages > 0:
+            try:
+                parse_page_ranges(ranges, self._detected_pages)
+            except ValueError as err:
+                messagebox.showerror("Invalid Page Selection", str(err))
+                return None
+
         out_p = self.output_var.get().strip() or None
+        if self._is_multi_output():
+            target_folder = os.path.abspath(out_p) if out_p else self.default_output_for(self.files)
+            return (
+                mode,
+                list(self.files),
+                target_folder,
+                ranges,
+                bool(self.force_var.get()),
+                extract_fmt,
+                int(self.dpi_var.get() or "200"),
+            )
+
         self.last_dir = os.path.dirname(os.path.abspath(out_p)) if out_p else self.default_dir
         return (
-            self.mode_var.get(),
+            mode,
             list(self.files),
             out_p,
-            self.ranges_var.get().strip(),
+            ranges,
             bool(self.force_var.get()),
+            extract_fmt,
+            int(self.dpi_var.get() or "200"),
         )

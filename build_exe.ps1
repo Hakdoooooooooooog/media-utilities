@@ -36,6 +36,7 @@ Write-Host "Building dist\MediaUtilities\MediaUtilities.exe ..." -ForegroundColo
     --collect-all tkinterdnd2 `
     --collect-data rembg `
     --collect-all onnxruntime `
+    --collect-all pypdfium2 `
     --recursive-copy-metadata rembg `
     --recursive-copy-metadata pymatting `
     gui.py
