@@ -65,17 +65,21 @@ utilities/
 
 ## Prerequisites
 
-- **Python 3.11 – 3.14** (or compatible `onnxruntime` environment)
-- **FFmpeg & FFprobe** installed and available in your system `PATH` (required for video probing and compression)
+- **Python 3.11 – 3.14** with Tkinter (bundled with the python.org installers; on Linux install `python3-tk`)
+- **FFmpeg & FFprobe** installed and available in your system `PATH` (required for video probing and compression). Install with `winget install Gyan.FFmpeg`, `brew install ffmpeg`, or `sudo apt install ffmpeg`
 - [`uv`](https://docs.astral.sh/uv/) (recommended) or standard `pip`
+- Internet access on first use of **Remove BG** (downloads the selected model into `.u2net/`)
 
 ## Setup & Installation
 
-1. **Navigate to the project directory:**
+1. **Clone the repository and enter the project directory:**
 
    ```bash
-   cd utilities
+   git clone https://github.com/Hakdoooooooooooog/media-utilities.git
+   cd media-utilities
    ```
+
+   _(If you already have the repo, just `cd` into the folder containing `gui.py`.)_
 
 2. **Create and activate a virtual environment:**
    - **Using `uv` (recommended):**
@@ -130,13 +134,22 @@ utilities/
    ffprobe -version
    ```
 
+5. **Launch the app** (activation is optional if you call the venv interpreter directly):
+
+   ```bash
+   python gui.py
+   ```
+
+   - **Windows, no activation:** `.venv\Scripts\python.exe gui.py`
+   - **macOS / Linux, no activation:** `.venv/bin/python gui.py`
+
+   On first launch, `config.json` is created automatically with a `Default` profile.
+
 ## Sample Usage
 
 ### 1. Launch the Unified GUI
 
-```bash
-python gui.py
-```
+Run `python gui.py` (see [Setup](#setup--installation) step 5).
 
 #### Video Compression Workflow
 
