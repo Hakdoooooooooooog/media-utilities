@@ -11,6 +11,7 @@ from builders.bg_remove.remover import remove_image_background
 from builders.compress_video.compress import compress_to_target_size, find_binary
 from builders.pdf_tools.pdf_ops import images_to_pdf, merge_pdfs, split_extract_pdf
 from shared.config_store import BASE_DIR, load_config_store, normalize_settings, save_config_store
+from shared.dropdown_select import SelectDropdown
 from shared.job_footer import JobFooter
 from shared.panels.bg_panel import RemoveBgPanel
 from shared.panels.compress_panel import CompressVideoPanel
@@ -18,8 +19,6 @@ from shared.panels.pdf_panel import PdfToolsPanel
 from shared.profile_bar import ProfileBar
 from shared.ui_helpers import _HoverTooltip, _LogStream
 from shared.ui_styles import (
-    DEFAULT_ACCENT,
-    DEFAULT_ACCENT_HOVER,
     FONT_SMALL_BOLD,
     FONT_SUBTITLE,
     FONT_TITLE,
@@ -32,6 +31,8 @@ DEFAULT_COMPRESS_DIR = os.path.join(BASE_DIR, "compressed")
 DEFAULT_BG_DIR = os.path.join(BASE_DIR, "bg_removed")
 DEFAULT_PDF_DIR = os.path.join(BASE_DIR, "pdf_out")
 
+TOOL_MODES: list[str] = ["Compress Video", "Remove BG", "PDF Tools"]
+
 
 class _EncoderBadges(ctk.CTkFrame):
     def __init__(self, parent, add_tooltip):
@@ -42,9 +43,9 @@ class _EncoderBadges(ctk.CTkFrame):
             font=FONT_SMALL_BOLD,
             fg_color="#242a32",
             text_color="#b8c2cf",
-            corner_radius=6,
+            corner_radius=999,
             padx=10,
-            pady=5,
+            pady=4,
         )
         self.gpu_badge.pack(side="left", padx=(0, 6))
         add_tooltip(self.gpu_badge, "Detected hardware encoder for active codec.")
@@ -55,9 +56,9 @@ class _EncoderBadges(ctk.CTkFrame):
             font=FONT_SMALL_BOLD,
             fg_color="#242a32",
             text_color="#b8c2cf",
-            corner_radius=6,
+            corner_radius=999,
             padx=10,
-            pady=5,
+            pady=4,
         )
         self.hevc_badge.pack(side="left")
         add_tooltip(self.hevc_badge, "HEVC (H.265) encoder availability.")
@@ -87,13 +88,16 @@ class MediaUtilitiesGUI(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Media Utilities")
-        self.geometry("800x790")
-        self.minsize(720, 680)
+        self.geometry("860x900")
+        self.minsize(780, 820)
         self.configure(fg_color="#121417")
 
         self._tooltips: list[_HoverTooltip] = []
         self._save_timer: str | None = None
         self._loading = False
+        self._cancel_event = threading.Event()
+        self._active_procs: set[subprocess.Popen] = set()
+        self._active_procs_lock = threading.Lock()
         self._config_data = load_config_store()
         self.tool_var = tk.StringVar(value=self._config_data["last_settings"]["tool"])
 
@@ -117,7 +121,7 @@ class MediaUtilitiesGUI(ctk.CTk):
 
     def _build_ui(self):
         hdr = ctk.CTkFrame(self, fg_color="transparent")
-        hdr.pack(side="top", fill="x", padx=18, pady=(14, 8))
+        hdr.pack(side="top", fill="x", padx=18, pady=(14, 6))
 
         left = ctk.CTkFrame(hdr, fg_color="transparent")
         left.pack(side="left", fill="x", expand=True)
@@ -130,33 +134,26 @@ class MediaUtilitiesGUI(ctk.CTk):
         right = ctk.CTkFrame(hdr, fg_color="transparent")
         right.pack(side="right")
 
-        self.tool_switch = ctk.CTkSegmentedButton(
-            right,
-            values=["Compress Video", "Remove BG", "PDF Tools"],
-            variable=self.tool_var,
-            command=self._on_tool_changed,
-            height=28,
-            fg_color="#242a32",
-            selected_color=DEFAULT_ACCENT,
-            selected_hover_color=DEFAULT_ACCENT_HOVER,
-            unselected_color="#242a32",
-            unselected_hover_color="#303844",
-        )
-        self.tool_switch.pack(side="left", padx=(0, 10))
-        segs = getattr(self.tool_switch, "_buttons_dict", None)
-        if isinstance(segs, dict) and segs:
-            self.add_tooltip(
-                list(segs.values()),
-                "Switch between video compression, background removal, and PDF tools.",
-            )
-
         self.badges = _EncoderBadges(right, self.add_tooltip)
-        self.badges.pack(side="left")
+        self.badges.pack(side="right")
+
+        selector_bar = ctk.CTkFrame(self, fg_color="transparent")
+        selector_bar.pack(side="top", fill="x", padx=18, pady=(0, 8))
+
+        self.mode_select = SelectDropdown(
+            selector_bar,
+            values=TOOL_MODES,
+            variable=self.tool_var,
+            on_select=self._on_tool_changed,
+            width=200,
+            label="MODE",
+        )
+        self.mode_select.pack(side="left")
 
         self.footer = JobFooter(
             self,
             on_run=self._start_active_tool,
-            on_cancel=lambda: self.footer.append_log("Stopping after current step...", "WARN"),
+            on_cancel=self._cancel_active_job,
             on_open_folder=self._open_output_folder,
             add_tooltip=self.add_tooltip,
         )
@@ -171,10 +168,15 @@ class MediaUtilitiesGUI(ctk.CTk):
             log=self.footer.append_log,
             add_tooltip=self.add_tooltip,
         )
-        self.profile_bar.pack(side="top", fill="x", padx=18)
+        self.profile_bar.pack(side="top", fill="x", padx=18, pady=(0, 6))
+
+        self.stage = ctk.CTkFrame(self, fg_color="transparent")
+        self.stage.pack(side="top", fill="both", expand=True, padx=18)
+        self.stage.grid_rowconfigure(0, weight=1)
+        self.stage.grid_columnconfigure(0, weight=1)
 
         self.compress_panel = CompressVideoPanel(
-            self,
+            self.stage,
             DEFAULT_COMPRESS_DIR,
             self._on_setting_changed,
             lambda: self.flush_config(False),
@@ -182,7 +184,7 @@ class MediaUtilitiesGUI(ctk.CTk):
             self.add_tooltip,
         )
         self.bg_panel = RemoveBgPanel(
-            self,
+            self.stage,
             DEFAULT_BG_DIR,
             self._on_setting_changed,
             lambda: self.flush_config(False),
@@ -190,13 +192,16 @@ class MediaUtilitiesGUI(ctk.CTk):
             self.add_tooltip,
         )
         self.pdf_panel = PdfToolsPanel(
-            self,
+            self.stage,
             DEFAULT_PDF_DIR,
             self._on_setting_changed,
             lambda: self.flush_config(False),
             self.footer.append_log,
             self.add_tooltip,
         )
+
+        for panel in (self.compress_panel, self.bg_panel, self.pdf_panel):
+            panel.grid(row=0, column=0, sticky="nsew")
 
         self.profile_bar.update_state()
 
@@ -218,25 +223,26 @@ class MediaUtilitiesGUI(ctk.CTk):
             self.pdf_panel.apply_norm(norm)
         finally:
             self._loading = False
+        self.mode_select.set(self.tool_var.get())
         self._switch_tool_ui(self.tool_var.get())
         self.profile_bar.set_silent_value(self._config_data["active_profile"])
 
     def _switch_tool_ui(self, tool: str):
-        for p in (self.compress_panel, self.bg_panel, self.pdf_panel):
-            p.pack_forget()
+        self.mode_select.set(tool)
+        self.mode_select.close()
 
         if tool == "Compress Video":
-            self.compress_panel.pack(fill="x", padx=18, before=self.footer)
+            self.compress_panel.tkraise()
             self.subtitle_label.configure(text="Target-size MP4 encoder (CPU & GPU)")
             self.footer.run_btn.configure(text="Compress")
-            self.badges.pack(side="left")
+            self.badges.pack(side="right")
         elif tool == "Remove BG":
-            self.bg_panel.pack(fill="x", padx=18, before=self.footer)
+            self.bg_panel.tkraise()
             self.subtitle_label.configure(text="Local background removal for images")
             self.footer.run_btn.configure(text="Remove BG")
             self.badges.pack_forget()
         else:
-            self.pdf_panel.pack(fill="x", padx=18, before=self.footer)
+            self.pdf_panel.tkraise()
             self.subtitle_label.configure(text="Merge, split/extract pages, or convert images to PDF")
             self.footer.run_btn.configure(text="Run PDF Tool")
             self.badges.pack_forget()
@@ -351,32 +357,105 @@ class MediaUtilitiesGUI(ctk.CTk):
         if os.name == "nt":
             os.startfile(folder)  # type: ignore[attr-defined]
 
-    def _run_in_thread(self, fn):
+    def _cancel_active_job(self):
+        if self._cancel_event.is_set():
+            return
+        self._cancel_event.set()
+        self.footer.append_log("Cancelling active job...", "WARN")
+        with self._active_procs_lock:
+            procs = list(self._active_procs)
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        def _force_kill_if_stuck():
+            with self._active_procs_lock:
+                still_alive = [p for p in self._active_procs if p.poll() is None]
+            for p in still_alive:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+        self.after(1500, _force_kill_if_stuck)
+
+    def _run_in_thread(self, fn, temp_output_path: str | None = None):
+        self._cancel_event.clear()
         self.footer.set_running(True)
         self.footer.set_theme_variant("default")
         self.footer.update_progress("Starting...", 0.0)
 
+        orig_popen = subprocess.Popen
+        cancel_event = self._cancel_event
+        active_procs = self._active_procs
+        active_procs_lock = self._active_procs_lock
+
+        class _TrackedPopen(orig_popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                with active_procs_lock:
+                    active_procs.add(self)
+                if cancel_event.is_set() and self.poll() is None:
+                    try:
+                        self.terminate()
+                    except Exception:
+                        pass
+
+            def wait(self, timeout=None):
+                try:
+                    return super().wait(timeout=timeout)
+                finally:
+                    with active_procs_lock:
+                        active_procs.discard(self)
+
         def _worker():
             out_s = _LogStream(self.footer.append_log)
             err_s = _LogStream(lambda m, _l: self.footer.append_log(m, "WARN"))
-            old_out, old_err = sys.stdout, sys.stderr
+            old_stdout, old_stderr = sys.stdout, sys.stderr
             sys.stdout, sys.stderr = out_s, err_s
+            subprocess.Popen = _TrackedPopen  # type: ignore[misc]
             try:
                 fn()
                 out_s.flush()
                 err_s.flush()
-                self.footer.update_progress("Completed", 1.0)
-                self.after(0, lambda: self.footer.set_theme_variant("done"))
-                self.footer.append_log("Done.", "OK")
+                if cancel_event.is_set():
+                    if temp_output_path and os.path.exists(temp_output_path):
+                        try:
+                            os.remove(temp_output_path)
+                        except OSError:
+                            pass
+                    self.footer.update_progress("Cancelled", 0.0)
+                    self.after(0, lambda: self.footer.set_theme_variant("error"))
+                    self.footer.append_log("Job cancelled.", "WARN")
+                else:
+                    self.footer.update_progress("Completed", 1.0)
+                    self.after(0, lambda: self.footer.set_theme_variant("done"))
+                    self.footer.append_log("Done.", "OK")
             except Exception as exc:
                 out_s.flush()
                 err_s.flush()
-                self.footer.update_progress("Failed", 0.0)
-                self.after(0, lambda: self.footer.set_theme_variant("error"))
-                self.footer.append_log(str(exc), "ERR")
-                self.after(0, lambda e=exc: messagebox.showerror("Error", str(e)))
+                if temp_output_path and os.path.exists(temp_output_path):
+                    try:
+                        os.remove(temp_output_path)
+                    except OSError:
+                        pass
+                if cancel_event.is_set():
+                    self.footer.update_progress("Cancelled", 0.0)
+                    self.after(0, lambda: self.footer.set_theme_variant("error"))
+                    self.footer.append_log("Job cancelled.", "WARN")
+                else:
+                    self.footer.update_progress("Failed", 0.0)
+                    self.after(0, lambda: self.footer.set_theme_variant("error"))
+                    self.footer.append_log(str(exc), "ERR")
+                    self.after(0, lambda e=exc: messagebox.showerror("Error", str(e)))
             finally:
-                sys.stdout, sys.stderr = old_out, old_err
+                subprocess.Popen = orig_popen  # type: ignore[misc]
+                sys.stdout, sys.stderr = old_stdout, old_stderr
+                with active_procs_lock:
+                    active_procs.clear()
                 self.after(0, lambda: self.footer.set_running(False))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -416,8 +495,9 @@ class MediaUtilitiesGUI(ctk.CTk):
                 return
             in_p, out_p, model, matting, bg_color, force = params
             self.footer.append_log(f"Remove BG -> Model: {model}", "INFO")
-            self._run_in_thread(
-                lambda: remove_image_background(
+
+            def _run_bg():
+                saved = remove_image_background(
                     input_path=in_p,
                     output_path=out_p,
                     output_dir=self.bg_panel.last_dir,
@@ -427,7 +507,9 @@ class MediaUtilitiesGUI(ctk.CTk):
                     force=force,
                     progress_callback=self.footer.update_progress,
                 )
-            )
+                self.after(0, lambda p=saved: self.bg_panel.set_preview(p, "Saved result:"))
+
+            self._run_in_thread(_run_bg)
         else:
             params = self.pdf_panel.get_job_params()
             if not params:
@@ -459,6 +541,7 @@ class MediaUtilitiesGUI(ctk.CTk):
                 )
 
     def _on_close(self):
+        self._cancel_active_job()
         self.compress_panel.cancel_timers()
         if self._save_timer:
             try:
