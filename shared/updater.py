@@ -24,7 +24,6 @@ from shared.ui_styles import (
     DONE_TEXT,
     ERR_TEXT,
     FONT_MICRO,
-    FONT_MONO_SMALL,
     FONT_SECTION,
     FONT_SMALL,
     FONT_SMALL_BOLD,
@@ -35,9 +34,36 @@ from shared.ui_styles import (
     TEXT_SECONDARY,
 )
 
-APP_VERSION = "1.0.4"
+def _resolve_app_version() -> str:
+    try:
+        from shared._version import APP_VERSION as stamped  # type: ignore[import-not-found]
+        if stamped:
+            return str(stamped).lstrip("vV")
+    except Exception:
+        pass
+    if not getattr(sys, "frozen", False):
+        try:
+            res = subprocess.run(
+                ["git", "describe", "--tags", "--abbrev=0"],
+                cwd=BASE_DIR,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip().lstrip("vV")
+        except Exception:
+            pass
+    return "0.0.0-dev"
+
+
+APP_VERSION = _resolve_app_version()
 GITHUB_REPO = "Hakdoooooooooooog/media-utilities"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+_INLINE_MD_RE = re.compile(r"(\*\*`[^`]+`\*\*|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))")
 
 
 @dataclass
@@ -105,6 +131,82 @@ def fetch_latest_release(timeout: int = 10) -> ReleaseInfo:
     )
 
 
+def _render_markdown_into_textbox(textbox: ctk.CTkTextbox, md_text: str) -> None:
+    """Renders GitHub release-note Markdown cleanly inside a CTkTextbox using Tk tags."""
+    tb = textbox._textbox  # Underlying tk.Text widget
+    tb.configure(state="normal")
+    tb.delete("1.0", "end")
+
+    tb.tag_configure("h1", font=("Segoe UI", 14, "bold"), foreground="#f8fafc", spacing1=6, spacing3=4)
+    tb.tag_configure("h2", font=("Segoe UI", 12, "bold"), foreground="#93c5fd", spacing1=10, spacing3=3)
+    tb.tag_configure("h3", font=("Segoe UI", 11, "bold"), foreground="#e2e8f0", spacing1=8, spacing3=2)
+    tb.tag_configure("body", font=("Segoe UI", 10), foreground="#cbd5e1", spacing3=2)
+    tb.tag_configure("bullet", font=("Segoe UI", 10), foreground="#cbd5e1", lmargin1=10, lmargin2=22, spacing3=3)
+    tb.tag_configure("bold", font=("Segoe UI", 10, "bold"), foreground="#f1f5f9")
+    tb.tag_configure("code", font=("Consolas", 10), foreground="#93c5fd")
+    tb.tag_configure("codeblock", font=("Consolas", 9), foreground="#bae6fd", background="#141c27", lmargin1=12, lmargin2=12)
+    tb.tag_configure("link", font=("Segoe UI", 10, "underline"), foreground="#60a5fa")
+    tb.tag_configure("rule", font=("Segoe UI", 4), foreground="#262d37", spacing1=4, spacing3=4)
+
+    def _insert_inline(text: str, base_tag: str) -> None:
+        pos = 0
+        for m in _INLINE_MD_RE.finditer(text):
+            if m.start() > pos:
+                tb.insert("end", text[pos : m.start()], (base_tag,))
+            tok = m.group(0)
+            if tok.startswith("**`") and tok.endswith("`**"):
+                tb.insert("end", tok[3:-3], (base_tag, "code"))
+            elif tok.startswith("**") and tok.endswith("**"):
+                tb.insert("end", tok[2:-2].replace("`", ""), (base_tag, "bold"))
+            elif tok.startswith("`") and tok.endswith("`"):
+                tb.insert("end", tok[1:-1], (base_tag, "code"))
+            elif tok.startswith("[") and "](" in tok:
+                label = tok[1 : tok.index("](")]
+                tb.insert("end", label, (base_tag, "link"))
+            pos = m.end()
+        if pos < len(text):
+            tb.insert("end", text[pos:], (base_tag,))
+
+    in_code_fence = False
+    for raw_line in md_text.replace("\r\n", "\n").split("\n"):
+        stripped = raw_line.strip()
+
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+
+        if in_code_fence:
+            tb.insert("end", raw_line + "\n", ("codeblock",))
+            continue
+
+        if not stripped:
+            tb.insert("end", "\n")
+            continue
+
+        if stripped in ("---", "***", "___"):
+            tb.insert("end", "─" * 58 + "\n", ("rule",))
+            continue
+
+        if stripped.startswith("### "):
+            _insert_inline(stripped[4:].strip(), "h3")
+            tb.insert("end", "\n")
+        elif stripped.startswith("## "):
+            _insert_inline(stripped[3:].strip(), "h2")
+            tb.insert("end", "\n")
+        elif stripped.startswith("# "):
+            _insert_inline(stripped[2:].strip(), "h1")
+            tb.insert("end", "\n")
+        elif stripped.startswith("- ") or stripped.startswith("* "):
+            tb.insert("end", "•  ", ("bullet",))
+            _insert_inline(stripped[2:].strip(), "bullet")
+            tb.insert("end", "\n")
+        else:
+            _insert_inline(stripped, "body")
+            tb.insert("end", "\n")
+
+    tb.configure(state="disabled")
+
+
 def _download_and_apply_windows_update(
     release: ReleaseInfo,
     progress_cb: Callable[[str, float], None],
@@ -141,7 +243,6 @@ def _download_and_apply_windows_update(
                     0.05 + 0.70 * min(done / total, 1.0),
                 )
 
-    # Verify SHA-256 if the release provides a .sha256 checksum asset
     if release.sha256_url:
         progress_cb("Verifying SHA-256 checksum...", 0.78)
         sha_req = urllib.request.Request(release.sha256_url, headers=headers)
@@ -156,7 +257,6 @@ def _download_and_apply_windows_update(
     with zipfile.ZipFile(zip_path, "r") as zf:
         zf.extractall(extract_dir)
 
-    # Locate the folder containing MediaUtilities.exe inside the extracted archive
     source_root = extract_dir
     for root, _dirs, files in os.walk(extract_dir):
         if any(f.lower() == "mediautilities.exe" for f in files):
@@ -187,13 +287,13 @@ def _download_and_apply_windows_update(
 
 
 class UpdateDialog(ctk.CTkToplevel):
-    """Modal showing release notes and one-click install for a newer GitHub release."""
+    """Modal showing formatted release notes and one-click install for a newer GitHub release."""
 
     def __init__(self, master, release: ReleaseInfo, on_exit_for_update: Callable[[], None]):
         super().__init__(master)
         self.title(f"Update Available — {release.tag_name}")
-        self.geometry("620x440")
-        self.minsize(500, 360)
+        self.geometry("640x460")
+        self.minsize(520, 380)
         self.configure(fg_color=APP_BG)
         try:
             self.transient(master)
@@ -245,15 +345,16 @@ class UpdateDialog(ctk.CTkToplevel):
             self,
             fg_color=INPUT_BG,
             text_color="#d5deea",
-            font=FONT_MONO_SMALL,
+            font=FONT_SMALL,
             border_width=1,
             border_color=BORDER_SUBTLE,
             corner_radius=8,
             wrap="word",
+            padx=8,
+            pady=6,
         )
         notes_box.pack(fill="both", expand=True, padx=18, pady=(0, 10))
-        notes_box.insert("1.0", self._release.notes)
-        notes_box.configure(state="disabled")
+        _render_markdown_into_textbox(notes_box, self._release.notes)
 
         self.status_lbl = ctk.CTkLabel(
             self, text="", font=FONT_MICRO, text_color=TEXT_MUTED, anchor="w"
