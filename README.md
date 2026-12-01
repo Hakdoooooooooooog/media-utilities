@@ -5,7 +5,8 @@ A local desktop utility suite built with Python and CustomTkinter for target-siz
 ## Features
 
 - **Modular Desktop GUI (`gui.py` + `shared/`):**
-  - Switch seamlessly between **Compress Video**, **Remove BG**, and **PDF Tools** from a single interface.
+  - Switch between **Compress Video**, **Remove BG**, and **PDF Tools** from the **MODE** dropdown (click to open, `Up` / `Down` + `Enter` to pick, `Esc` to close).
+  - Compact, text-only file details (size, duration, resolution, page count) instead of thumbnail previews.
   - Persistent user settings and profiles (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) with live `Saved` / `● Modified` status and auto-save to `config.json`.
   - Background worker threading with live progress bar, completion/error theme states, hover tooltips, and an Activity Log.
 - **Target-Size MP4 Compression (`builders/compress_video/compress.py`):**
@@ -50,6 +51,7 @@ utilities/
 │   │   └── pdf_panel.py            # PDF Tools UI panel
 │   ├── __init__.py
 │   ├── config_store.py             # Persistent settings & profile management (config.json)
+│   ├── dropdown_select.py          # SelectDropdown (single-select) & CheckDropdown (multi-select)
 │   ├── job_footer.py               # Run/Cancel/Open Folder controls, progress & activity log
 │   ├── profile_bar.py              # Profile selector & CRUD actions
 │   ├── ui_helpers.py               # Hover tooltips & log stream
@@ -138,7 +140,7 @@ python gui.py
 
 #### Video Compression Workflow
 
-1. Select **Compress Video** in the top mode switcher.
+1. Select **Compress Video** in the **MODE** dropdown.
 2. Click **Browse** to pick an input video (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`). The output defaults to `compressed/<name>_compressed.mp4`.
 3. Enter a **Target Size (MB)** (e.g., `25` or `85`) and review the **Estimated Output** bitrate and resolution readout.
 4. Expand **More Options** to configure **Preset** (`fast`, `medium`, `slow`), **Max Height** (`1080`, `720`, `480`), **CPU Threads**, **Use GPU**, **HEVC / H.265**, **Auto Downscale**, or **Force**.
@@ -146,7 +148,7 @@ python gui.py
 
 #### Background Removal Workflow
 
-1. Select **Remove BG** in the top mode switcher.
+1. Select **Remove BG** in the **MODE** dropdown.
 2. Click **Browse** to select an image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tiff`). The output defaults to `bg_removed/<name>_nobg.png`.
 3. Select a **Model** (`u2netp` for fast cutouts, `u2net` or `isnet-general-use` for finer detail) and **Backdrop** (`Transparent`, `White`, `Black`, or `Green`).
 4. Optionally enable **Alpha Matting** for fine edge refinement or **Force Overwrite**.
@@ -154,7 +156,7 @@ python gui.py
 
 #### PDF Tools Workflow
 
-1. Select **PDF Tools** in the top mode switcher.
+1. Select **PDF Tools** in the **MODE** dropdown.
 2. Choose an **Operation** (**Merge PDFs**, **Split / Extract Pages**, or **Images to PDF**).
 3. Add files using the list buttons, reorder items with **Up** / **Down** (for merging or image-to-PDF), and enter **Pages to Extract** (e.g., `1-3, 5`) when splitting/extracting.
 4. Click **Run PDF Tool** to save into `pdf_out/` (or a custom **Save As** path).
@@ -162,7 +164,8 @@ python gui.py
 #### Profiles & Auto-Save
 
 - Any setting change auto-saves to `config.json` and reloads on next launch.
-- Use **Save**, **New**, **Duplicate**, **Rename**, and **Delete** in the **Profile** bar to manage reusable presets across tools.
+- Use **Save**, **New**, **Duplicate**, **Rename**, and **Delete** in the **Profile** bar to manage reusable presets across tools. `Default` cannot be renamed or deleted.
+- The status next to the profile menu shows `Saved` when settings match the profile and `● Modified` when they differ. Press **Save** to overwrite the profile.
 
 ### 2. Command-Line Usage (`compress.py`)
 
