@@ -789,17 +789,15 @@ class MediaUtilitiesGUI(_BaseCTk):
                 )
             elif mode == "Split / Extract Pages":
                 if extract_fmt in ("PNG", "JPG"):
-                    target_dir = out_p or out_dir
                     self._run_in_thread(
                         lambda: pdf_to_images(
-                            files[0], ranges, target_dir, extract_fmt, dpi, force, self.footer.update_progress
+                            files[0], ranges, out_p, out_dir, extract_fmt, dpi, force, self.footer.update_progress
                         )
                     )
                 elif extract_fmt == "Split PDFs":
-                    target_dir = out_p or out_dir
                     self._run_in_thread(
                         lambda: split_pdf_to_individual_pdfs(
-                            files[0], ranges, target_dir, force, self.footer.update_progress
+                            files[0], ranges, out_p, out_dir, force, self.footer.update_progress
                         )
                     )
                 else:

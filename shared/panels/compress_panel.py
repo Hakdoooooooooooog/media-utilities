@@ -4,8 +4,10 @@ import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
 
-from builders.compress_video.compress import NVENC_PRESET_MAP, probe_video, resolve_target_height
+from builders.compress_video.compress import NVENC_PRESET_MAP, choose_auto_audio_kbps, probe_video, resolve_target_height
 from shared.config_store import DEFAULT_SETTINGS
+from shared.quick_io import VIDEO_EXTS
+from shared.validators import dedupe_and_filter_files, sanitize_filename, sanitize_output_dir_path, sanitize_output_file_path, validate_writable_dir, validate_positive_float
 from shared.ui_styles import (
     BORDER_SUBTLE,
     ENTRY_STYLE,
@@ -249,10 +251,13 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.input_var.trace_add("write", lambda *_a: self._on_input_changed())
 
     def load_files(self, paths: list[str], log_selection: bool = True):
-        valid = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
+        valid, dupes, invalid = dedupe_and_filter_files(paths, (), VIDEO_EXTS)
+        if dupes or invalid:
+            self._log(f'Filtered video selection (skipped {dupes} duplicate(s), {invalid} unsupported/empty).', 'WARN')
         if not valid:
             return
         if len(valid) == 1:
+            self._custom_output = False
             self.queued_files = []
             self.clear_queue_btn.pack_forget()
             self.input_var.set(valid[0])
@@ -397,7 +402,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             self.accordion_body.pack_forget()
 
     def default_output_for(self, input_path: str) -> str:
-        stem = os.path.splitext(os.path.basename(input_path))[0]
+        stem = sanitize_filename(os.path.splitext(os.path.basename(input_path))[0], fallback="video")
         return os.path.join(os.path.abspath(self.last_dir or self.default_dir), f"{stem}_compressed.mp4")
 
     def _on_manual_output(self, _e=None):
@@ -465,7 +470,10 @@ class CompressVideoPanel(ctk.CTkFrame):
     def _browse_input(self):
         paths = filedialog.askopenfilenames(
             title="Select Video(s)",
-            filetypes=[("Video files", "*.mp4 *.mkv *.mov *.avi *.webm"), ("All files", "*.*")],
+            filetypes=[
+                ("Video files", "*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.flv *.wmv *.ts *.m2ts *.mts *.mpg *.mpeg *.3gp *.ogv"),
+                ("All files", "*.*"),
+            ],
         )
         if paths:
             self.load_files(list(paths), log_selection=True)
@@ -534,7 +542,7 @@ class CompressVideoPanel(ctk.CTkFrame):
 
         total_kbps = (target_mb * 8192 * 0.95) / self._duration_s
         has_a = True if self._has_audio is None else self._has_audio
-        a_kbps = 0 if not has_a else (128 if total_kbps > 256 else 64)
+        a_kbps = 0 if not has_a else choose_auto_audio_kbps(total_kbps)
         v_kbps = int(total_kbps - a_kbps)
         if v_kbps < 50:
             self.estimate_label.configure(text=f"Target too small ({v_kbps}k video bitrate)", text_color=ERR_TEXT)
@@ -571,24 +579,25 @@ class CompressVideoPanel(ctk.CTkFrame):
             messagebox.showerror("Invalid Input", "Select one or more valid input video files.")
             return None
         try:
-            mb = float(self.target_mb_var.get().strip())
-            if mb <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("Invalid Target Size", "Target MB must be greater than 0.")
-            return None
-
-        out_p = self.output_var.get().strip() or None
-        if len(inputs) > 1:
-            if out_p and os.path.isdir(out_p):
-                self.last_dir = os.path.abspath(out_p)
-            elif out_p:
-                self.last_dir = os.path.dirname(os.path.abspath(out_p))
+            mb = validate_positive_float(self.target_mb_var.get(), "Target Size (MB)", min_val=0.1, max_val=50_000.0)
+            if len(inputs) > 1:
+                out_p = sanitize_output_dir_path(self.output_var.get())
             else:
-                self.last_dir = self.default_dir
-            out_p = None
-        else:
-            self.last_dir = os.path.dirname(os.path.abspath(out_p)) if out_p else self.default_dir
+                out_p = sanitize_output_file_path(self.output_var.get(), ".mp4", inputs)
+        except ValueError as err:
+            messagebox.showerror("Invalid Settings", str(err))
+            return None
+        try:
+            if len(inputs) > 1:
+                chosen_dir = out_p if out_p else (self.last_dir or self.default_dir)
+                self.last_dir = validate_writable_dir(chosen_dir)
+                out_p = None
+            else:
+                chosen_dir = os.path.dirname(out_p) if out_p else (self.last_dir or self.default_dir)
+                self.last_dir = validate_writable_dir(chosen_dir)
+        except ValueError as err:
+            messagebox.showerror("Invalid Output Folder", str(err))
+            return None
 
         max_h = None if self.max_height_var.get() == "Auto" else int(self.max_height_var.get())
         threads = None if self.threads_var.get() == "Auto" else int(self.threads_var.get())

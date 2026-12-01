@@ -4,7 +4,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageOps
 
 from builders.pdf_tools.pdf_ops import (
     EXTRACT_DPI_OPTIONS,
@@ -15,8 +15,9 @@ from builders.pdf_tools.pdf_ops import (
     get_pdf_page_count,
     parse_page_ranges,
 )
-from shared.pdf_preview_modal import PdfPagePreviewModal
+from shared.pdf_preview_modal import ImageSequencePreviewModal, PdfPagePreviewModal
 from shared.quick_io import DOCX_EXTS, IMAGE_EXTS, PDF_EXTS
+from shared.validators import dedupe_and_filter_files, sanitize_output_file_path, validate_writable_dir
 from shared.ui_styles import (
     BORDER_SUBTLE,
     DEFAULT_ACCENT,
@@ -38,7 +39,7 @@ from shared.ui_styles import (
 )
 
 MAX_THUMBNAIL_PAGES = 40
-THUMB_BOX = (84, 112)
+THUMB_BOX = (76, 94)
 SINGLE_FILE_MODES = {"Split / Extract Pages", "PDF to DOCX", "DOCX to PDF"}
 
 
@@ -69,7 +70,11 @@ class PdfToolsPanel(ctk.CTkFrame):
         self._page_cards: list[ctk.CTkFrame] = []
         self._thumb_refs: list[ctk.CTkImage | None] = []
         self._thumb_gen_id = 0
-        self._preview_modal: PdfPagePreviewModal | None = None
+        self._preview_modal: PdfPagePreviewModal | ImageSequencePreviewModal | None = None
+        self._img_cards: list[ctk.CTkFrame] = []
+        self._img_thumb_refs: list[ctk.CTkImage | None] = []
+        self._img_gen_id = 0
+        self._img_selected_idx = 0
 
         self.mode_var = tk.StringVar(value="Merge PDFs")
         self.single_input_var = tk.StringVar()
@@ -198,6 +203,11 @@ class PdfToolsPanel(ctk.CTkFrame):
         )
         self.add_btn.pack(side="left", padx=(0, 6))
 
+        self.zoom_img_btn = ctk.CTkButton(
+            btn_row, text="Zoom", width=56, command=self._open_selected_image_inspector, **SMALL_BTN_STYLE
+        )
+        self._add_tooltip(self.zoom_img_btn, "Open zoomable preview for selected image (or double-click thumbnail).")
+
         self.remove_btn = ctk.CTkButton(
             btn_row, text="Remove", width=66, command=self._remove_selected, **SMALL_BTN_STYLE
         )
@@ -222,14 +232,21 @@ class PdfToolsPanel(ctk.CTkFrame):
         )
         self.clear_btn.pack(side="left")
 
-        list_wrap = ctk.CTkFrame(
+        self.list_wrap = ctk.CTkFrame(
             self.queue_block, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
         )
-        list_wrap.pack(fill="x", padx=14, pady=(0, 4))
+        self.list_wrap.pack(fill="x", padx=14, pady=(0, 4))
 
+        self.list_scroll = ctk.CTkScrollbar(
+            self.list_wrap,
+            orientation="vertical",
+            width=14,
+            button_color="#262e3a",
+            button_hover_color="#374254",
+        )
         self.listbox = tk.Listbox(
-            list_wrap,
-            height=3,
+            self.list_wrap,
+            height=5,
             bg=INPUT_BG,
             fg="#cbd5e1",
             selectbackground=DEFAULT_ACCENT,
@@ -238,8 +255,11 @@ class PdfToolsPanel(ctk.CTkFrame):
             borderwidth=0,
             highlightthickness=0,
             font=("Consolas", 10),
+            yscrollcommand=self.list_scroll.set,
         )
-        self.listbox.pack(fill="x", padx=8, pady=5)
+        self.list_scroll.configure(command=self.listbox.yview)
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=5)
+        self.list_scroll.pack(side="right", fill="y", padx=(4, 4), pady=4)
         self.listbox.bind("<<ListboxSelect>>", lambda _e: self._on_selection_changed())
         self.listbox.bind("<Delete>", lambda _e: self._remove_selected())
         self.listbox.bind("<BackSpace>", lambda _e: self._remove_selected())
@@ -255,7 +275,21 @@ class PdfToolsPanel(ctk.CTkFrame):
             justify="left",
             wraplength=680,
         )
-        self.detail_label.pack(fill="x", padx=14, pady=(0, 10))
+        self.detail_label.pack(fill="x", padx=14, pady=(0, 8))
+
+        # Visual thumbnail strip (replaces text Listbox in Images to PDF mode — zero redundancy!)
+        self.img_preview_frame = ctk.CTkFrame(
+            self.queue_block, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
+        )
+        self.img_thumb_strip = ctk.CTkScrollableFrame(
+            self.img_preview_frame,
+            orientation="horizontal",
+            height=136,
+            fg_color="transparent",
+            scrollbar_button_color="#262e3a",
+            scrollbar_button_hover_color="#374254",
+        )
+        self.img_thumb_strip.pack(fill="x", padx=6, pady=4)
 
         # --- C) Interactive Page Checker + Thumbnail Strip (ONLY shown once a PDF is loaded!) ---
         self.page_picker_frame = ctk.CTkFrame(
@@ -421,6 +455,144 @@ class PdfToolsPanel(ctk.CTkFrame):
         except Exception as exc:
             self._log(f"Could not open PDF preview: {exc}", "ERR")
 
+    def _active_queue_index(self) -> int:
+        if not self.files:
+            return -1
+        if self.mode_var.get() == "Images to PDF":
+            return max(0, min(self._img_selected_idx, len(self.files) - 1))
+        sel = self.listbox.curselection()
+        return sel[0] if (sel and sel[0] < len(self.files)) else 0
+
+    def _select_image_card(self, idx: int):
+        if not self.files:
+            return
+        self._img_selected_idx = max(0, min(idx, len(self.files) - 1))
+        self._highlight_selected_img_card()
+        self._sync_action_buttons()
+        self.refresh_details()
+
+    def _open_selected_image_inspector(self):
+        if not self.files:
+            return
+        self._open_image_inspector(self._active_queue_index())
+
+    def _open_image_inspector(self, idx: int = 0):
+        if not self.files:
+            return
+        if self._preview_modal is not None and self._preview_modal.winfo_exists():
+            try:
+                self._preview_modal.destroy()
+            except Exception:
+                pass
+        try:
+            self._preview_modal = ImageSequencePreviewModal(
+                self.winfo_toplevel(), self.files, initial_index=idx
+            )
+        except Exception as exc:
+            self._log(f"Could not open image preview: {exc}", "ERR")
+
+    def _highlight_selected_img_card(self):
+        active_idx = self._active_queue_index()
+        for i, card in enumerate(self._img_cards):
+            card.configure(border_color=DEFAULT_ACCENT if i == active_idx else BORDER_SUBTLE)
+
+    def _rebuild_image_thumbnails(self):
+        self._img_gen_id += 1
+        gen_id = self._img_gen_id
+        for child in self.img_thumb_strip.winfo_children():
+            child.destroy()
+        self._img_cards.clear()
+        self._img_thumb_refs.clear()
+
+        if self.mode_var.get() != "Images to PDF":
+            self.img_preview_frame.pack_forget()
+            return
+
+        if not self.img_preview_frame.winfo_ismapped():
+            self.img_preview_frame.pack(fill="x", padx=14, pady=(0, 4), before=self.detail_label)
+
+        if not self.files:
+            ctk.CTkLabel(
+                self.img_thumb_strip,
+                text="Drop images anywhere, press Ctrl+V, or click '+ Add Images'.",
+                font=FONT_MICRO,
+                text_color=TEXT_MUTED,
+            ).pack(side="left", padx=10, pady=44)
+            return
+
+        paths_snap = list(self.files[:MAX_THUMBNAIL_PAGES])
+        labels: list[ctk.CTkLabel] = []
+
+        for idx, path in enumerate(paths_snap):
+            self._img_thumb_refs.append(None)
+            card = ctk.CTkFrame(
+                self.img_thumb_strip,
+                fg_color=SURFACE_BG,
+                border_width=2,
+                border_color=BORDER_SUBTLE,
+                corner_radius=8,
+            )
+            card.pack(side="left", padx=(4, 6), pady=3)
+            self._img_cards.append(card)
+
+            img_lbl = ctk.CTkLabel(
+                card,
+                text="...",
+                width=THUMB_BOX[0],
+                height=THUMB_BOX[1] - 8,
+                fg_color="#10141b",
+                text_color=TEXT_MUTED,
+                font=FONT_MICRO,
+                corner_radius=5,
+                cursor="hand2",
+            )
+            img_lbl.pack(padx=4, pady=(4, 2))
+            img_lbl.bind("<Button-1>", lambda _e, i=idx: self._select_image_card(i))
+            img_lbl.bind("<Double-Button-1>", lambda _e, i=idx: self._open_image_inspector(i))
+            self._add_tooltip(img_lbl, f"Pg {idx + 1}: {os.path.basename(path)} (click to select, double-click to zoom)")
+            labels.append(img_lbl)
+
+            pg_lbl = ctk.CTkLabel(card, text=f"Pg {idx + 1}", font=FONT_MICRO, text_color=TEXT_SECONDARY)
+            pg_lbl.pack(pady=(0, 3))
+            pg_lbl.bind("<Button-1>", lambda _e, i=idx: self._select_image_card(i))
+
+        if len(self.files) > MAX_THUMBNAIL_PAGES:
+            ctk.CTkLabel(
+                self.img_thumb_strip,
+                text=f"+{len(self.files) - MAX_THUMBNAIL_PAGES} more\nUse Zoom Preview",
+                font=FONT_MICRO,
+                text_color=TEXT_SECONDARY,
+                justify="center",
+            ).pack(side="left", padx=12)
+
+        self._highlight_selected_img_card()
+
+        def _render():
+            w_max, h_max = THUMB_BOX[0], THUMB_BOX[1] - 10
+            for idx, p in enumerate(paths_snap):
+                if self._img_gen_id != gen_id:
+                    return
+                try:
+                    with Image.open(p) as raw_im:
+                        im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                        im.thumbnail((w_max * 2, h_max * 2), Image.Resampling.LANCZOS)
+                        dw = max(1, im.width // 2)
+                        dh = max(1, im.height // 2)
+                except Exception:
+                    continue
+
+                def _apply(i=idx, img=im, w=dw, h=dh):
+                    if self._img_gen_id != gen_id or i >= len(labels):
+                        img.close()
+                        return
+                    ctk_im = ctk.CTkImage(light_image=img, dark_image=img, size=(w, h))
+                    self._img_thumb_refs[i] = ctk_im
+                    labels[i].configure(image=ctk_im, text="")
+
+                self.after(0, _apply)
+
+        threading.Thread(target=_render, daemon=True).start()
+
     def _update_card_borders(self):
         for idx, card in enumerate(self._page_cards):
             selected = self._page_vars[idx].get() if idx < len(self._page_vars) else False
@@ -449,6 +621,7 @@ class PdfToolsPanel(ctk.CTkFrame):
         self._thumb_refs.clear()
         self._detected_pages = total_pages
         self._sync_page_picker_visibility()
+        self._rebuild_image_thumbnails()
 
         if total_pages <= 0:
             self.page_status_lbl.configure(text="")
@@ -675,6 +848,24 @@ class PdfToolsPanel(ctk.CTkFrame):
             extra = f" ({self._detected_pages} page(s))" if self._detected_pages > 0 else ""
             self._log(f"Selected: {os.path.basename(path)}{extra}", "INFO")
 
+    def _append_unique_files(self, paths: list[str], allowed_exts: set[str], noun: str, log_selection: bool = True):
+        added, dupes, invalid = dedupe_and_filter_files(paths, self.files, allowed_exts)
+        if added:
+            start_idx = len(self.files)
+            self.files.extend(added)
+            self._refresh_list(start_idx)
+        notes = []
+        if dupes:
+            notes.append(f"skipped {dupes} duplicate(s)")
+        if invalid:
+            notes.append(f"skipped {invalid} unsupported/empty")
+        suffix = f" ({', '.join(notes)})" if notes else ""
+        if log_selection:
+            if added:
+                self._log(f"Added {len(added)} {noun}(s){suffix}.", "INFO")
+            elif notes:
+                self._log(f"No new {noun}s added ({', '.join(notes)}).", "WARN")
+
     def load_files(self, paths: list[str], log_selection: bool = True):
         valid = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
         if not valid:
@@ -696,10 +887,7 @@ class PdfToolsPanel(ctk.CTkFrame):
                 self.files.clear()
                 self.mode_var.set("Images to PDF")
                 self.sync_mode_ui()
-            self.files.extend(imgs)
-            self._refresh_list(len(self.files) - len(imgs))
-            if log_selection:
-                self._log(f"Added {len(imgs)} image(s) to PDF queue.", "INFO")
+            self._append_unique_files(imgs, IMAGE_EXTS, "image", log_selection=log_selection)
         elif pdfs:
             cur_mode = self.mode_var.get()
             if cur_mode in ("Images to PDF", "DOCX to PDF"):
@@ -712,16 +900,15 @@ class PdfToolsPanel(ctk.CTkFrame):
                 if len(pdfs) > 1 and cur_mode == "Split / Extract Pages":
                     self.mode_var.set("Merge PDFs")
                     self.sync_mode_ui()
-                    self.files.extend(pdfs)
-                    self._refresh_list(len(self.files) - len(pdfs))
+                    self._append_unique_files(pdfs, PDF_EXTS, "PDF", log_selection=log_selection)
+                    if self.files and not self._custom_output:
+                        self.output_var.set(self.default_output_for(self.files))
+                    return
                 else:
                     self._set_single_file(pdfs[0], log_selection=log_selection)
                     return
             else:
-                self.files.extend(pdfs)
-                self._refresh_list(len(self.files) - len(pdfs))
-            if log_selection:
-                self._log(f"Added {len(pdfs)} PDF(s) to queue.", "INFO")
+                self._append_unique_files(pdfs, PDF_EXTS, "PDF", log_selection=log_selection)
 
         if self.files and not self._custom_output:
             self.output_var.set(self.default_output_for(self.files))
@@ -742,12 +929,10 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def collect_dict(self) -> dict:
         out_val = self.output_var.get().strip()
-        if out_val and self._is_multi_output():
-            out_dir = os.path.dirname(os.path.abspath(out_val)) or self.last_dir
-        elif out_val and os.path.isdir(out_val):
+        if out_val and os.path.isdir(out_val):
             out_dir = os.path.abspath(out_val)
         elif out_val:
-            out_dir = os.path.dirname(os.path.abspath(out_val))
+            out_dir = os.path.dirname(os.path.abspath(out_val)) or self.last_dir
         else:
             out_dir = self.last_dir
         return {
@@ -761,9 +946,9 @@ class PdfToolsPanel(ctk.CTkFrame):
         count = len(self.files)
         can_reorder = not self._is_single_mode() and count > 1
 
-        sel = self.listbox.curselection()
-        idx = sel[0] if (sel and sel[0] < count) else -1
+        idx = self._active_queue_index()
 
+        self.zoom_img_btn.configure(state="normal" if count > 0 else "disabled")
         self.remove_btn.configure(state="normal" if count > 0 else "disabled")
         self.clear_btn.configure(state="normal" if count > 0 else "disabled")
         self.up_btn.configure(state="normal" if (can_reorder and idx > 0) else "disabled")
@@ -773,6 +958,7 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def _on_selection_changed(self):
         self._sync_action_buttons()
+        self._highlight_selected_img_card()
         self.refresh_details()
 
     def sync_mode_ui(self):
@@ -811,19 +997,30 @@ class PdfToolsPanel(ctk.CTkFrame):
             if mode == "Images to PDF":
                 self.list_lbl.configure(text="Input Images")
                 self.add_btn.configure(text="+ Add Images")
+                self.up_btn.configure(text="←")
+                self.down_btn.configure(text="→")
+                self.list_wrap.pack_forget()
+                if not self.zoom_img_btn.winfo_ismapped():
+                    self.zoom_img_btn.pack(side="left", padx=(0, 4), after=self.add_btn)
             else:
                 self.list_lbl.configure(text="Input PDFs")
                 self.add_btn.configure(text="+ Add PDFs")
+                self.up_btn.configure(text="↑")
+                self.down_btn.configure(text="↓")
+                self.zoom_img_btn.pack_forget()
+                self.img_preview_frame.pack_forget()
+                if not self.list_wrap.winfo_ismapped():
+                    self.list_wrap.pack(fill="x", padx=14, pady=(0, 4), before=self.detail_label)
 
         self._sync_page_picker_visibility()
 
         # Output label, hint & browse button
         if is_multi:
             ext = "pdf" if fmt == "Split PDFs" else fmt.lower()
-            folder_suffix = {"Split PDFs": "_split_pdfs", "PNG": "_png", "JPG": "_jpg"}[fmt]
-            self.out_lbl.configure(text="Output Folder")
-            self.out_hint_lbl.configure(text=f"creates <name>{folder_suffix}/page_01.{ext}")
-            self.browse_out_btn.configure(text="Folder")
+            zip_suffix = {"Split PDFs": "_split_pdfs", "PNG": "_png", "JPG": "_jpg"}[fmt]
+            self.out_lbl.configure(text="Output ZIP Archive")
+            self.out_hint_lbl.configure(text=f"packages page_01.{ext}... into <name>{zip_suffix}.zip")
+            self.browse_out_btn.configure(text="Save As")
         elif mode == "PDF to DOCX":
             self.out_lbl.configure(text="Output Word Document")
             self.out_hint_lbl.configure(text="defaults to pdf_out/<name>.docx")
@@ -872,14 +1069,13 @@ class PdfToolsPanel(ctk.CTkFrame):
 
         if not count:
             self.detail_label.configure(
-                text="Drop files anywhere, paste with Ctrl+V, or use the add button above.",
+                text=("Click a thumbnail to select, double-click to zoom, or use ← / → to reorder." if mode == "Images to PDF" else "Drop files anywhere, paste with Ctrl+V, or use the add button above."),
                 text_color=TEXT_MUTED,
             )
             self._sync_action_buttons()
             return
 
-        sel = self.listbox.curselection()
-        idx = sel[0] if (sel and sel[0] < count) else 0
+        idx = max(0, self._active_queue_index())
         target = self.files[idx]
         ext = os.path.splitext(target)[1].lower()
 
@@ -928,7 +1124,12 @@ class PdfToolsPanel(ctk.CTkFrame):
             self.listbox.insert("end", f"{i:02d}.  {os.path.basename(p)}")
         if self.files:
             clamped = max(0, min(select_idx, len(self.files) - 1))
+            self._img_selected_idx = clamped
             self.listbox.selection_set(clamped)
+            self.listbox.see(clamped)
+        else:
+            self._img_selected_idx = 0
+        self._rebuild_image_thumbnails()
         self.refresh_details()
 
     def _browse_inputs(self):
@@ -953,17 +1154,13 @@ class PdfToolsPanel(ctk.CTkFrame):
                 filetypes=[("Image files", "*.png *.jpg *.jpeg *.webp *.bmp *.tiff"), ("All files", "*.*")],
             )
             if ps:
-                self.files.extend(ps)
-                self._refresh_list(len(self.files) - len(ps))
-                self._log(f"Added {len(ps)} image(s).", "INFO")
+                self._append_unique_files(list(ps), IMAGE_EXTS, "image", log_selection=True)
         else:
             ps = filedialog.askopenfilenames(
                 title="Select PDFs", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")]
             )
             if ps:
-                self.files.extend(ps)
-                self._refresh_list(len(self.files) - len(ps))
-                self._log(f"Added {len(ps)} PDF(s).", "INFO")
+                self._append_unique_files(list(ps), PDF_EXTS, "PDF", log_selection=True)
 
         if self.files and not self._custom_output:
             self.output_var.set(self.default_output_for(self.files))
@@ -971,8 +1168,9 @@ class PdfToolsPanel(ctk.CTkFrame):
     def _remove_selected(self):
         if not self.files:
             return
-        sel = self.listbox.curselection()
-        idx = sel[0] if (sel and sel[0] < len(self.files)) else len(self.files) - 1
+        idx = self._active_queue_index()
+        if idx < 0:
+            idx = len(self.files) - 1
         removed = self.files.pop(idx)
         self._refresh_list(idx)
         self._log(f"Removed: {os.path.basename(removed)}", "INFO")
@@ -980,10 +1178,10 @@ class PdfToolsPanel(ctk.CTkFrame):
             self.output_var.set(self.default_output_for(self.files) if self.files else "")
 
     def _move(self, delta: int):
-        sel = self.listbox.curselection()
-        if not sel:
+        idx = self._active_queue_index()
+        if idx < 0:
             return
-        idx, nxt = sel[0], sel[0] + delta
+        nxt = idx + delta
         if nxt < 0 or nxt >= len(self.files):
             return
         self.files[idx], self.files[nxt] = self.files[nxt], self.files[idx]
@@ -1021,22 +1219,14 @@ class PdfToolsPanel(ctk.CTkFrame):
 
     def _browse_output(self):
         if self._is_multi_output():
-            folder = filedialog.askdirectory(title="Select Output Folder", initialdir=self.last_dir)
-            if folder:
-                self.output_var.set(folder)
-                self.last_dir = os.path.abspath(folder)
-                self._custom_output = True
-                self._on_immediate_save()
-                self._log(f"Output Folder: {folder}", "INFO")
-            return
-
-        is_docx = self.mode_var.get() == "PDF to DOCX"
-        ext = ".docx" if is_docx else ".pdf"
-        ftypes = (
-            [("Word documents", "*.docx"), ("All files", "*.*")]
-            if is_docx
-            else [("PDF files", "*.pdf"), ("All files", "*.*")]
-        )
+            ext = ".zip"
+            ftypes = [("ZIP archives", "*.zip"), ("All files", "*.*")]
+        elif self.mode_var.get() == "PDF to DOCX":
+            ext = ".docx"
+            ftypes = [("Word documents", "*.docx"), ("All files", "*.*")]
+        else:
+            ext = ".pdf"
+            ftypes = [("PDF files", "*.pdf"), ("All files", "*.*")]
 
         cur = self.output_var.get().strip()
         if cur:
@@ -1080,20 +1270,15 @@ class PdfToolsPanel(ctk.CTkFrame):
                 messagebox.showerror("Invalid Page Selection", str(err))
                 return None
 
-        out_p = self.output_var.get().strip() or None
-        if self._is_multi_output():
-            target_folder = os.path.abspath(out_p) if out_p else self.default_output_for(self.files)
-            return (
-                mode,
-                list(self.files),
-                target_folder,
-                ranges,
-                bool(self.force_var.get()),
-                extract_fmt,
-                int(self.dpi_var.get() or "200"),
-            )
+        try:
+            default_ext = ".zip" if self._is_multi_output() else (".docx" if mode == "PDF to DOCX" else ".pdf")
+            out_p = sanitize_output_file_path(self.output_var.get(), default_ext, self.files)
+            target_dir = os.path.dirname(out_p) if out_p else (self.last_dir or self.default_dir)
+            self.last_dir = validate_writable_dir(target_dir)
+        except ValueError as err:
+            messagebox.showerror("Invalid Output Path", str(err))
+            return None
 
-        self.last_dir = os.path.dirname(os.path.abspath(out_p)) if out_p else self.default_dir
         return (
             mode,
             list(self.files),

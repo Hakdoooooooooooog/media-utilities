@@ -6,7 +6,8 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageOps
 
 from builders.bg_remove.remover import BG_MODELS, build_bg_output_path
-from shared.quick_io import copy_image_to_clipboard, grab_clipboard_files
+from shared.quick_io import IMAGE_EXTS, copy_image_to_clipboard, grab_clipboard_files
+from shared.validators import dedupe_and_filter_files, sanitize_output_dir_path, sanitize_output_file_path, validate_writable_dir
 from shared.ui_styles import (
     BORDER_SUBTLE,
     ENTRY_STYLE,
@@ -227,11 +228,14 @@ class RemoveBgPanel(ctk.CTkFrame):
         self._log(msg, "OK" if ok else "WARN")
 
     def load_files(self, paths: list[str], log_selection: bool = True):
-        valid = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
+        valid, dupes, invalid = dedupe_and_filter_files(paths, (), IMAGE_EXTS)
+        if dupes or invalid:
+            self._log(f'Filtered image selection (skipped {dupes} duplicate(s), {invalid} unsupported/empty).', 'WARN')
         if not valid:
             return
         self._clear_output_preview()
         if len(valid) == 1:
+            self._custom_output = False
             self.queued_files = []
             self.clear_queue_btn.pack_forget()
             self.input_var.set(valid[0])
@@ -433,17 +437,25 @@ class RemoveBgPanel(ctk.CTkFrame):
             messagebox.showerror("Invalid Input", "Select or paste one or more valid image files.")
             return None
 
-        out_p = self.output_var.get().strip() or None
-        if len(inputs) > 1:
-            if out_p and os.path.isdir(out_p):
-                self.last_dir = os.path.abspath(out_p)
-            elif out_p:
-                self.last_dir = os.path.dirname(os.path.abspath(out_p))
+        try:
+            if len(inputs) > 1:
+                out_p = sanitize_output_dir_path(self.output_var.get())
             else:
-                self.last_dir = self.default_dir
-            out_p = None
-        else:
-            self.last_dir = os.path.dirname(os.path.abspath(out_p)) if out_p else self.default_dir
+                out_p = sanitize_output_file_path(self.output_var.get(), ".png", inputs)
+        except ValueError as err:
+            messagebox.showerror("Invalid Output Path", str(err))
+            return None
+        try:
+            if len(inputs) > 1:
+                chosen_dir = out_p if out_p else (self.last_dir or self.default_dir)
+                self.last_dir = validate_writable_dir(chosen_dir)
+                out_p = None
+            else:
+                chosen_dir = os.path.dirname(out_p) if out_p else (self.last_dir or self.default_dir)
+                self.last_dir = validate_writable_dir(chosen_dir)
+        except ValueError as err:
+            messagebox.showerror("Invalid Output Folder", str(err))
+            return None
 
         color = self.color_var.get()
         bg_color = None if color == "Transparent" else color

@@ -1,7 +1,9 @@
 import argparse
 from collections.abc import Callable
+from dataclasses import dataclass
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -9,6 +11,12 @@ import tempfile
 from tqdm import tqdm
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
 
 NVENC_PRESET_MAP = {
     "ultrafast": "p1",
@@ -35,10 +43,29 @@ AMF_QUALITY_MAP = {
 }
 
 
+@dataclass(frozen=True)
+class VideoInfo:
+    duration: float
+    has_audio: bool
+    width: int
+    height: int
+    video_stream_index: int
+    audio_stream_index: int | None
+    fps: float | None
+    sar_non_square: bool
+
+
 def _app_base_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _sanitize_stem(name: str, fallback: str = "video") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .")
+    if not cleaned or cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        return fallback
+    return cleaned[:160]
 
 
 def find_binary(name: str) -> str:
@@ -81,6 +108,7 @@ def detect_gpu_encoder(ffmpeg_bin: str, use_hevc: bool) -> tuple[str, str] | Non
                 "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
                 "-frames:v", "1",
+                "-pix_fmt", "yuv420p",
                 "-c:v", codec,
                 "-f", "null", "-",
             ],
@@ -94,35 +122,192 @@ def detect_gpu_encoder(ffmpeg_bin: str, use_hevc: bool) -> tuple[str, str] | Non
     return None
 
 
-def probe_video(input_path: str, ffprobe_bin: str) -> tuple[float, bool, int]:
-    """Returns (duration_seconds, has_audio, height) using ffprobe JSON output."""
+def _parse_float(value: object) -> float | None:
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s or s.upper() == "N/A":
+        return None
+    try:
+        v = float(s)
+        return v if v > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_hms_duration(value: object) -> float | None:
+    if not value:
+        return None
+    m = re.match(r"^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$", str(value).strip())
+    if not m:
+        return None
+    total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return total if total > 0 else None
+
+
+def _parse_fraction(value: object) -> float | None:
+    if not value:
+        return None
+    s = str(value).strip()
+    if "/" in s:
+        num_s, den_s = s.split("/", 1)
+        try:
+            num, den = float(num_s), float(den_s)
+            if num > 0 and den > 0:
+                return num / den
+        except ValueError:
+            return None
+    return _parse_float(s)
+
+
+def _extract_rotation(stream: dict) -> int:
+    tags = stream.get("tags") or {}
+    for key in ("rotate", "ROTATE"):
+        if key in tags:
+            try:
+                return int(round(float(tags[key])))
+            except (TypeError, ValueError):
+                pass
+    for sd in stream.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                return int(round(float(sd["rotation"])))
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
+def _probe_duration_fallback(input_path: str, ffprobe_bin: str, fps: float | None) -> float | None:
+    """Counts packets on the primary video stream for headerless WebM/MKV/TS files."""
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-count_packets",
+                "-show_entries", "stream=nb_read_packets",
+                "-of", "json",
+                input_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_NO_WINDOW,
+            timeout=30,
+        )
+        if res.returncode == 0 and fps and fps > 0:
+            data = json.loads(res.stdout or "{}")
+            streams = data.get("streams") or []
+            if streams:
+                pkts = _parse_float(streams[0].get("nb_read_packets"))
+                if pkts:
+                    return pkts / fps
+    except Exception:
+        pass
+    return None
+
+
+def probe_video_info(input_path: str, ffprobe_bin: str) -> VideoInfo:
+    """Probes video metadata safely, ignoring attached cover-art and handling rotated/headerless files."""
     result = subprocess.run(
         [
             ffprobe_bin,
             "-v", "error",
-            "-show_entries", "format=duration:stream=codec_type,height",
+            "-show_entries",
+            (
+                "format=duration,tags:"
+                "stream=index,codec_type,width,height,duration,avg_frame_rate,r_frame_rate,"
+                "sample_aspect_ratio,disposition,tags,side_data_list"
+            ),
             "-of", "json",
             input_path,
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
         creationflags=_NO_WINDOW,
     )
-    data = json.loads(result.stdout)
-    duration = float(data.get("format", {}).get("duration", 0))
-    if duration <= 0:
-        raise ValueError("Could not determine a valid video duration.")
+    data = json.loads(result.stdout or "{}")
+    streams = data.get("streams") or []
 
-    streams = data.get("streams", [])
-    has_audio = any(s.get("codec_type") == "audio" for s in streams)
-    video_streams = [s for s in streams if s.get("codec_type") == "video"]
-    if not video_streams or not video_streams[0].get("height"):
+    # Ignore embedded cover-art / thumbnails (disposition.attached_pic == 1)
+    video_streams = [
+        s for s in streams
+        if s.get("codec_type") == "video"
+        and not (s.get("disposition") or {}).get("attached_pic")
+        and s.get("width")
+        and s.get("height")
+    ]
+    if not video_streams:
         raise ValueError("Could not find a valid video stream.")
 
-    height = int(video_streams[0]["height"])
-    return duration, has_audio, height
+    v_stream = video_streams[0]
+    v_index = int(v_stream.get("index", 0))
+    width = int(v_stream["width"])
+    height = int(v_stream["height"])
+
+    rotation = _extract_rotation(v_stream)
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+
+    fps = _parse_fraction(v_stream.get("avg_frame_rate")) or _parse_fraction(v_stream.get("r_frame_rate"))
+    if fps is not None and (fps < 1.0 or fps > 1000.0):
+        fps = None
+
+    sar = str(v_stream.get("sample_aspect_ratio") or "").strip()
+    sar_non_square = bool(sar and sar not in ("1:1", "0:1", "N/A"))
+
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    has_audio = bool(audio_streams)
+    a_index = int(audio_streams[0]["index"]) if has_audio and "index" in audio_streams[0] else None
+
+    fmt = data.get("format") or {}
+    fmt_tags = fmt.get("tags") or {}
+    v_tags = v_stream.get("tags") or {}
+
+    duration = (
+        _parse_float(fmt.get("duration"))
+        or _parse_float(v_stream.get("duration"))
+        or _parse_hms_duration(v_tags.get("DURATION") or v_tags.get("duration"))
+        or _parse_hms_duration(fmt_tags.get("DURATION") or fmt_tags.get("duration"))
+        or _probe_duration_fallback(input_path, ffprobe_bin, fps)
+    )
+    if not duration or duration <= 0:
+        raise ValueError("Could not determine a valid video duration.")
+
+    return VideoInfo(
+        duration=duration,
+        has_audio=has_audio,
+        width=width,
+        height=height,
+        video_stream_index=v_index,
+        audio_stream_index=a_index,
+        fps=fps,
+        sar_non_square=sar_non_square,
+    )
+
+
+def probe_video(input_path: str, ffprobe_bin: str) -> tuple[float, bool, int]:
+    """Returns (duration_seconds, has_audio, height) using ffprobe JSON output."""
+    info = probe_video_info(input_path, ffprobe_bin)
+    return info.duration, info.has_audio, info.height
+
+
+def choose_auto_audio_kbps(target_total_kbps: float) -> int:
+    """Selects a balanced stereo AAC bitrate that scales down gracefully for tight size targets."""
+    if target_total_kbps > 300:
+        return 128
+    if target_total_kbps > 180:
+        return 96
+    if target_total_kbps > 110:
+        return 64
+    return 48
 
 
 def resolve_target_height(
@@ -156,7 +341,7 @@ def resolve_target_height(
             raise ValueError("--max-height must be at least 144.")
         target = min(target, max_height)
 
-    target -= target % 2
+    target = max(144, target - (target % 2))
     return target
 
 
@@ -165,9 +350,39 @@ def build_output_path(input_abs: str, output_path: str | None, output_dir: str) 
     if output_path:
         return os.path.abspath(output_path)
 
-    stem = os.path.splitext(os.path.basename(input_abs))[0]
+    stem = _sanitize_stem(os.path.splitext(os.path.basename(input_abs))[0])
     os.makedirs(output_dir, exist_ok=True)
     return os.path.abspath(os.path.join(output_dir, f"{stem}_compressed.mp4"))
+
+
+def _build_video_filter(info: VideoInfo, target_height: int) -> list[str]:
+    """Builds a compatibility-hardened filtergraph (even dims, square SAR, 8-bit yuv420p)."""
+    filters: list[str] = []
+    if target_height < info.height:
+        filters.append(f"scale=-2:{target_height}")
+    elif (info.width % 2 != 0) or (info.height % 2 != 0):
+        # Guarantee even dimensions for yuv420p / H.264 / HEVC encoders
+        filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+
+    if info.sar_non_square or target_height < info.height:
+        filters.append("setsar=1")
+
+    # Convert 10-bit / 4:4:4 / RGB inputs to 8-bit 4:2:0 before GPU or CPU encoders
+    filters.append("format=yuv420p")
+    return ["-vf", ",".join(filters)]
+
+
+def _compat_codec_args(use_hevc: bool, target_height: int, gpu_vendor: str | None) -> list[str]:
+    """Returns profile/level/tag flags for broad playback across iOS, Android, web, Discord, and Windows."""
+    args = ["-pix_fmt", "yuv420p"]
+    if use_hevc:
+        args.extend(["-tag:v", "hvc1"])
+    else:
+        args.extend(["-profile:v", "high"])
+        if gpu_vendor is None:
+            level = "4.1" if target_height <= 1080 else "5.1"
+            args.extend(["-level:v", level])
+    return args
 
 
 def run_ffmpeg_with_progress(
@@ -189,12 +404,14 @@ def run_ffmpeg_with_progress(
     if progress_callback is not None:
         progress_callback(desc, 0.0)
 
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_file:
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
         process = subprocess.Popen(
             full_cmd,
             stdout=subprocess.PIPE,
             stderr=stderr_file,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             cwd=cwd,
             creationflags=_NO_WINDOW,
@@ -254,7 +471,7 @@ def compress_to_target_size(
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
 ) -> str | None:
-    """Compresses an MP4 file to a target size in MB with broad playback compatibility."""
+    """Compresses a video file to a target size in MB with broad cross-platform playback compatibility."""
     ffmpeg_bin = find_binary("ffmpeg")
     ffprobe_bin = find_binary("ffprobe")
 
@@ -265,6 +482,8 @@ def compress_to_target_size(
         raise ValueError("Target size must be greater than 0 MB.")
     if threads is not None and threads < 1:
         raise ValueError("--threads must be at least 1.")
+    if preset not in NVENC_PRESET_MAP:
+        raise ValueError(f"Unsupported preset '{preset}'.")
 
     output_abs = build_output_path(input_abs, output_path, output_dir)
     if os.path.normcase(input_abs) == os.path.normcase(output_abs):
@@ -282,19 +501,34 @@ def compress_to_target_size(
     if dest_dir:
         os.makedirs(dest_dir, exist_ok=True)
 
-    duration, has_audio, source_height = probe_video(input_abs, ffprobe_bin)
+    info = probe_video_info(input_abs, ffprobe_bin)
+    duration = info.duration
+    has_audio = info.has_audio
+    source_height = info.height
 
-    # Convert MB to kilobits (1 MB = 8192 kbits) with a 5% buffer for MP4 overhead
+    # Convert MB to kilobits (1 MB = 8192 kbits) with a 5% buffer for MP4 container overhead
     target_total_kbps = (target_mb * 8192 * 0.95) / duration
 
-    if not has_audio:
+    if not has_audio or info.audio_stream_index is None:
         effective_audio_kbps = 0
         audio_args = ["-an"]
+        map_args = ["-map", f"0:{info.video_stream_index}", "-dn", "-sn"]
     else:
         effective_audio_kbps = (
-            audio_kbps if audio_kbps is not None else (128 if target_total_kbps > 256 else 64)
+            audio_kbps if audio_kbps is not None else choose_auto_audio_kbps(target_total_kbps)
         )
-        audio_args = ["-c:a", "aac", "-b:a", f"{effective_audio_kbps}k"]
+        # Normalize to universal AAC-LC stereo @ 48 kHz (fixes 5.1/7.1 MKV and exotic sample rates)
+        audio_args = [
+            "-c:a", "aac",
+            "-ac", "2",
+            "-ar", "48000",
+            "-b:a", f"{effective_audio_kbps}k",
+        ]
+        map_args = [
+            "-map", f"0:{info.video_stream_index}",
+            "-map", f"0:{info.audio_stream_index}",
+            "-dn", "-sn",
+        ]
 
     video_kbps = int(target_total_kbps - effective_audio_kbps)
     if video_kbps < 50:
@@ -306,9 +540,17 @@ def compress_to_target_size(
     target_height = resolve_target_height(
         source_height, video_kbps, use_hevc, max_height, auto_scale
     )
-    scale_args = (
-        ["-vf", f"scale=-2:{target_height}"] if target_height < source_height else []
-    )
+    vf_args = _build_video_filter(info, target_height)
+
+    # Cap ultra-high framerates (> 60fps phone slow-mo / high-Hz captures) to 60fps for broad playback
+    fps_args = ["-r", "60"] if (info.fps is not None and info.fps > 60.5) else []
+
+    # Muxer resilience for trimmed MKV/TS/OBS streams and instant web/mobile streaming
+    mux_args = [
+        "-max_muxing_queue_size", "4096",
+        "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart",
+    ]
 
     gpu_info = detect_gpu_encoder(ffmpeg_bin, use_hevc) if use_gpu else None
     if use_gpu and gpu_info is None:
@@ -320,24 +562,21 @@ def compress_to_target_size(
         gpu_vendor = None
         codec = "libx265" if use_hevc else "libx264"
 
-    compat_video_args = ["-pix_fmt", "yuv420p"]
-    if use_hevc:
-        compat_video_args.extend(["-tag:v", "hvc1"])
+    thread_args = ["-threads", str(threads)] if threads else []
 
-    thread_args = ["-threads", str(threads)] if (threads and not gpu_vendor) else []
-
-    audio_label = f"{effective_audio_kbps}k" if has_audio else "none"
+    audio_label = f"{effective_audio_kbps}k stereo 48kHz" if has_audio else "none"
     res_label = (
         f"{source_height}p -> {target_height}p"
         if target_height < source_height
         else f"{source_height}p (original)"
     )
-    thread_label = f" | Threads: {threads}" if thread_args else ""
+    fps_label = " | FPS: capped 60" if fps_args else ""
+    thread_label = f" | Threads: {threads}" if (thread_args and not gpu_vendor) else ""
     print(f"Input:  '{input_abs}' ({input_mb:.2f} MB, {duration:.1f}s)")
     print(f"Output: '{output_abs}' (target ~{target_mb} MB)")
     print(
         f"Encoder: {codec} | Resolution: {res_label} | "
-        f"Video: {video_kbps}k | Audio: {audio_label} | Preset: {preset}{thread_label}\n"
+        f"Video: {video_kbps}k | Audio: {audio_label} | Preset: {preset}{fps_label}{thread_label}\n"
     )
 
     temp_fd, temp_output = tempfile.mkstemp(suffix=".mp4", dir=dest_dir or ".")
@@ -354,6 +593,57 @@ def compress_to_target_size(
             outer_cb(f"{desc} — {pct}%", overall)
 
         return _cb
+
+    def _run_cpu_two_pass(work_dir: str):
+        cpu_codec = "libx265" if use_hevc else "libx264"
+        compat_args = _compat_codec_args(use_hevc, target_height, gpu_vendor=None)
+        if use_hevc:
+            stats_path = os.path.join(work_dir, "x265_2pass.log").replace("\\", "/")
+            pass1_args = ["-x265-params", f"pass=1:stats={stats_path}"]
+            pass2_args = ["-x265-params", f"pass=2:stats={stats_path}"]
+        else:
+            passlog = os.path.join(work_dir, "ffmpeg2pass")
+            pass1_args = ["-pass", "1", "-passlogfile", passlog]
+            pass2_args = ["-pass", "2", "-passlogfile", passlog]
+
+        run_ffmpeg_with_progress(
+            [
+                ffmpeg_bin, "-y", "-i", input_abs,
+                "-map", f"0:{info.video_stream_index}", "-dn", "-sn",
+                *vf_args, *fps_args,
+                "-c:v", cpu_codec, *compat_args,
+                "-b:v", f"{video_kbps}k",
+                "-preset", preset,
+                *thread_args,
+                *pass1_args,
+                "-an", "-max_muxing_queue_size", "4096",
+                "-f", "mp4", os.devnull,
+            ],
+            duration,
+            desc="Pass 1/2 (Analyzing)",
+            cwd=work_dir,
+            progress_callback=_pass_cb(1, 2),
+        )
+
+        run_ffmpeg_with_progress(
+            [
+                ffmpeg_bin, "-y", "-i", input_abs,
+                *map_args,
+                *vf_args, *fps_args,
+                "-c:v", cpu_codec, *compat_args,
+                "-b:v", f"{video_kbps}k",
+                "-preset", preset,
+                *thread_args,
+                *pass2_args,
+                *audio_args,
+                *mux_args,
+                temp_output,
+            ],
+            duration,
+            desc="Pass 2/2 (Encoding)",
+            cwd=work_dir,
+            progress_callback=_pass_cb(2, 2),
+        )
 
     try:
         with tempfile.TemporaryDirectory() as work_dir:
@@ -385,65 +675,43 @@ def compress_to_target_size(
                 gpu_args = None
 
             if gpu_args is not None:
-                run_ffmpeg_with_progress(
-                    [
-                        ffmpeg_bin, "-y", "-i", input_abs,
-                        *scale_args,
-                        "-c:v", codec, *compat_video_args,
-                        *gpu_args,
-                        *audio_args,
-                        "-movflags", "+faststart",
-                        temp_output,
-                    ],
-                    duration,
-                    desc=f"GPU Encoding ({codec})",
-                    cwd=work_dir,
-                    progress_callback=_pass_cb(1, 1),
-                )
+                compat_args = _compat_codec_args(use_hevc, target_height, gpu_vendor=gpu_vendor)
+                try:
+                    run_ffmpeg_with_progress(
+                        [
+                            ffmpeg_bin, "-y", "-i", input_abs,
+                            *map_args,
+                            *vf_args, *fps_args,
+                            "-c:v", codec, *compat_args,
+                            *gpu_args,
+                            *audio_args,
+                            *mux_args,
+                            temp_output,
+                        ],
+                        duration,
+                        desc=f"GPU Encoding ({codec})",
+                        cwd=work_dir,
+                        progress_callback=_pass_cb(1, 1),
+                    )
+                except RuntimeError as gpu_err:
+                    print(
+                        f"Warning: GPU encoding ({codec}) failed; falling back to CPU. "
+                        f"Reason: {str(gpu_err).splitlines()[-1]}\n"
+                    )
+                    _run_cpu_two_pass(work_dir)
             else:
-                pass1_args = ["-x265-params", "pass=1"] if use_hevc else ["-pass", "1"]
-                pass2_args = ["-x265-params", "pass=2"] if use_hevc else ["-pass", "2"]
+                _run_cpu_two_pass(work_dir)
 
-                run_ffmpeg_with_progress(
-                    [
-                        ffmpeg_bin, "-y", "-i", input_abs,
-                        *scale_args,
-                        "-c:v", codec, *compat_video_args,
-                        "-b:v", f"{video_kbps}k",
-                        "-preset", preset,
-                        *thread_args,
-                        *pass1_args,
-                        "-an", "-f", "mp4", os.devnull,
-                    ],
-                    duration,
-                    desc="Pass 1/2 (Analyzing)",
-                    cwd=work_dir,
-                    progress_callback=_pass_cb(1, 2),
-                )
-
-                run_ffmpeg_with_progress(
-                    [
-                        ffmpeg_bin, "-y", "-i", input_abs,
-                        *scale_args,
-                        "-c:v", codec, *compat_video_args,
-                        "-b:v", f"{video_kbps}k",
-                        "-preset", preset,
-                        *thread_args,
-                        *pass2_args,
-                        *audio_args,
-                        "-movflags", "+faststart",
-                        temp_output,
-                    ],
-                    duration,
-                    desc="Pass 2/2 (Encoding)",
-                    cwd=work_dir,
-                    progress_callback=_pass_cb(2, 2),
-                )
+        if not os.path.isfile(temp_output) or os.path.getsize(temp_output) == 0:
+            raise RuntimeError("FFmpeg completed without producing a valid non-empty MP4 file.")
 
         os.replace(temp_output, output_abs)
     except BaseException:
         if os.path.exists(temp_output):
-            os.remove(temp_output)
+            try:
+                os.remove(temp_output)
+            except OSError:
+                pass
         raise
 
     final_mb = os.path.getsize(output_abs) / (1024 * 1024)
@@ -477,7 +745,7 @@ def parse_args():
         "-a", "--audio-kbps",
         type=int,
         default=None,
-        help="Audio bitrate in kbps (default: auto 128k or 64k)",
+        help="Audio bitrate in kbps (default: auto 48k-128k stereo 48kHz)",
     )
     parser.add_argument(
         "--gpu",

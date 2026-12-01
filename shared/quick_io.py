@@ -8,7 +8,12 @@ import tempfile
 
 from PIL import Image, ImageGrab
 
-VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
+from shared.validators import clean_path
+
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v",
+    ".flv", ".wmv", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".3gp", ".ogv",
+}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"}
 PDF_EXTS = {".pdf"}
 DOCX_EXTS = {".docx", ".doc"}
@@ -18,19 +23,25 @@ CLIP_DIR = os.path.join(tempfile.gettempdir(), "media_utilities_clip")
 
 def classify_paths(paths: list[str]) -> tuple[list[str], list[str], list[str], list[str]]:
     videos, images, pdfs, docxs = [], [], [], []
+    seen: set[str] = set()
     for raw in paths:
-        p = raw.strip().strip('"')
+        p = clean_path(raw)
         if not p or not os.path.isfile(p):
             continue
-        ext = os.path.splitext(p)[1].lower()
+        abs_p = os.path.abspath(p)
+        norm = os.path.normcase(abs_p)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        ext = os.path.splitext(abs_p)[1].lower()
         if ext in VIDEO_EXTS:
-            videos.append(os.path.abspath(p))
+            videos.append(abs_p)
         elif ext in IMAGE_EXTS:
-            images.append(os.path.abspath(p))
+            images.append(abs_p)
         elif ext in PDF_EXTS:
-            pdfs.append(os.path.abspath(p))
+            pdfs.append(abs_p)
         elif ext in DOCX_EXTS:
-            docxs.append(os.path.abspath(p))
+            docxs.append(abs_p)
     return videos, images, pdfs, docxs
 
 
