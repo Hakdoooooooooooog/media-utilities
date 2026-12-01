@@ -12,9 +12,11 @@ from builders.bg_remove.remover import (
     MAX_SESSION_CACHE,
     _bounded_ichol,
     _cache_put,
+    _compute_bg_runtime_profile,
     _predict_cutout_alpha_matting,
     _predict_cutout_fast,
     _save_image_for_ext,
+    get_available_memory_mb,
     remove_image_background,
 )
 from shared.constants import BG_MODELS
@@ -107,10 +109,11 @@ def test_alpha_matting_downscales_oversized_image_and_preserves_full_res(monkeyp
         lambda oriented, *_a, **_kw: Image.new("L", oriented.size, 200),
     )
 
-    def _fake_matting(work_rgba, _work_mask, _erode_size):
+    def _fake_matting(work_rgba, _work_mask, _erode_size, _profile=None):
         seen_sizes.append(work_rgba.size)
         return Image.new("RGBA", work_rgba.size, (10, 20, 30, 180))
 
+    monkeypatch.setattr("builders.bg_remove.remover.get_available_memory_mb", lambda: 3072)
     monkeypatch.setattr("builders.bg_remove.remover._run_pymatting_alpha", _fake_matting)
 
     src = Image.new("RGB", (3000, 3000), (120, 140, 160))
@@ -136,7 +139,7 @@ def test_alpha_matting_memory_error_falls_back_without_re_running_onnx(monkeypat
         mask_calls += 1
         return Image.new("L", oriented.size, 222)
 
-    def _oom_matting(_work_rgba, _work_mask, _erode_size):
+    def _oom_matting(_work_rgba, _work_mask, _erode_size, _profile=None):
         raise MemoryError("Unable to allocate array")
 
     monkeypatch.setattr("builders.bg_remove.remover._predict_mask_from_oriented", _fake_mask)
@@ -184,3 +187,52 @@ def test_bounded_ichol_caps_max_nnz_and_falls_back_to_jacobi(monkeypatch) -> Non
     assert recorded_nnz == [500_000]
     assert recorded_nnz[0] <= 20_000_000
     assert result is sentinel
+
+
+def test_get_available_memory_mb_returns_positive_or_none() -> None:
+    avail = get_available_memory_mb()
+    assert avail is None or (isinstance(avail, int) and avail > 0)
+
+
+def test_compute_bg_runtime_profile_scales_with_ram_and_cpu(monkeypatch) -> None:
+    high = _compute_bg_runtime_profile(avail_mb=8192, cpu_count=16)
+    normal = _compute_bg_runtime_profile(avail_mb=3072, cpu_count=8)
+    tight = _compute_bg_runtime_profile(avail_mb=1536, cpu_count=8)
+    critical = _compute_bg_runtime_profile(avail_mb=512, cpu_count=8)
+
+    monkeypatch.setattr("builders.bg_remove.remover.get_available_memory_mb", lambda: None)
+    unknown = _compute_bg_runtime_profile(avail_mb=None, cpu_count=8)
+
+    assert high.matting_pixel_budget > normal.matting_pixel_budget > tight.matting_pixel_budget > critical.matting_pixel_budget
+    assert high.ort_threads == 8
+    assert normal.ort_threads == 4
+    assert tight.ort_threads == 2
+    assert critical.ort_threads == 1
+    assert critical.allow_ichol is False
+    assert high.allow_ichol is True
+    assert unknown.matting_pixel_budget == MAX_MATTING_PIXELS
+    assert unknown.ort_threads == 4
+
+
+def test_bounded_ichol_skips_ichol_when_disabled(monkeypatch) -> None:
+    import types
+
+    class _FakeMatrix:
+        nnz = 100
+
+    def _unexpected_ichol(*_a, **_kw):
+        raise AssertionError("ichol should be skipped when allow_ichol=False")
+
+    sentinel = object()
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "pymatting.preconditioner.ichol",
+        types.SimpleNamespace(ichol=_unexpected_ichol),
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "pymatting.preconditioner.jacobi",
+        types.SimpleNamespace(jacobi=lambda _m: sentinel),
+    )
+
+    assert _bounded_ichol(_FakeMatrix(), max_nnz_cap=1_000_000, allow_ichol=False) is sentinel

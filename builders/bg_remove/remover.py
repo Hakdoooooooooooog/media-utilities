@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import gc
 import math
 import os
@@ -8,6 +9,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from shared.constants import BG_MODELS, GITHUB_ALLOWED_HOSTS, GITHUB_REPO, IMAGE_EXTS
@@ -27,6 +29,110 @@ NUMBA_CACHE_DIR = APP_PATHS.numba_cache_dir
 MAX_MODEL_BYTES = 250 * 1024 * 1024
 MAX_SESSION_CACHE = 1
 MAX_MATTING_PIXELS = 1_500_000
+
+
+@dataclass(frozen=True)
+class BgRuntimeProfile:
+    matting_pixel_budget: int
+    max_ichol_nnz: int
+    ort_threads: int
+    blas_threads: int
+    allow_ichol: bool
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def get_available_memory_mb() -> int | None:
+    """Returns usable free RAM/commit budget in MB on the current host, or None if unavailable."""
+    if os.name == "nt":
+        try:
+            stat = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                usable = min(int(stat.ullAvailPhys), int(stat.ullAvailPageFile))
+                if usable > 0:
+                    return max(1, usable // (1024 * 1024))
+        except Exception:
+            return None
+        return None
+
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    return max(1, kb // 1024)
+    except OSError:
+        pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            if pages > 0 and page_size > 0:
+                return max(1, (pages * page_size) // (1024 * 1024))
+        except (ValueError, OSError):
+            pass
+    return None
+
+
+def _compute_bg_runtime_profile(
+    avail_mb: int | None = None, cpu_count: int | None = None
+) -> BgRuntimeProfile:
+    """Derives ONNX thread counts and PyMatting memory limits from live host capability."""
+    cpus = max(1, cpu_count if cpu_count is not None else (os.cpu_count() or 4))
+    free_mb = get_available_memory_mb() if avail_mb is None else avail_mb
+
+    if free_mb is None:
+        return BgRuntimeProfile(
+            matting_pixel_budget=MAX_MATTING_PIXELS,
+            max_ichol_nnz=12_000_000,
+            ort_threads=min(4, cpus),
+            blas_threads=min(4, cpus),
+            allow_ichol=True,
+        )
+    if free_mb >= 6144:
+        return BgRuntimeProfile(
+            matting_pixel_budget=2_500_000,
+            max_ichol_nnz=25_000_000,
+            ort_threads=min(8, cpus),
+            blas_threads=min(6, cpus),
+            allow_ichol=True,
+        )
+    if free_mb >= 2560:
+        return BgRuntimeProfile(
+            matting_pixel_budget=MAX_MATTING_PIXELS,
+            max_ichol_nnz=12_000_000,
+            ort_threads=min(4, cpus),
+            blas_threads=min(4, cpus),
+            allow_ichol=True,
+        )
+    if free_mb >= 1024:
+        return BgRuntimeProfile(
+            matting_pixel_budget=900_000,
+            max_ichol_nnz=4_000_000,
+            ort_threads=min(2, cpus),
+            blas_threads=min(2, cpus),
+            allow_ichol=True,
+        )
+    return BgRuntimeProfile(
+        matting_pixel_budget=500_000,
+        max_ichol_nnz=0,
+        ort_threads=1,
+        blas_threads=1,
+        allow_ichol=False,
+    )
 
 _MODEL_SPECS: dict[str, dict[str, Any]] = {
     "u2netp": {
@@ -149,11 +255,18 @@ def _get_ort_session(
 
     import onnxruntime as ort
 
+    profile = _compute_bg_runtime_profile()
+    logger.debug(
+        "ONNX runtime profile for '%s': threads=%d, matting_budget=%d px",
+        model_name,
+        profile.ort_threads,
+        profile.matting_pixel_budget,
+    )
     sess_opts = ort.SessionOptions()
     sess_opts.log_severity_level = 3
     # Prevent ONNX Runtime BFCArena from holding gigabytes of virtual commit between runs.
     sess_opts.enable_cpu_mem_arena = False
-    sess_opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 4))
+    sess_opts.intra_op_num_threads = profile.ort_threads
     sess_opts.inter_op_num_threads = 1
     providers = ["CPUExecutionProvider"]
     session = ort.InferenceSession(model_path, sess_options=sess_opts, providers=providers)
@@ -169,7 +282,8 @@ def _predict_mask_from_oriented(
     cancel_event: threading.Event | None = None,
 ) -> Image.Image:
     """Runs single-session ONNX inference and returns an L-mode alpha mask at oriented.size."""
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+    profile = _compute_bg_runtime_profile()
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(profile.blas_threads))
     import numpy as np
     from PIL import Image
 
@@ -258,12 +372,17 @@ def _predict_cutout_fast(
             oriented.close()
 
 
-def _bounded_ichol(matrix: Any) -> Any:
-    """Runs PyMatting ichol with matrix-proportional max_nnz to avoid 3.72 GiB over-allocation."""
+def _bounded_ichol(
+    matrix: Any, *, max_nnz_cap: int = 12_000_000, allow_ichol: bool = True
+) -> Any:
+    """Runs PyMatting ichol with host-adapted max_nnz to avoid 3.72 GiB over-allocation."""
     from pymatting.preconditioner.ichol import ichol
     from pymatting.preconditioner.jacobi import jacobi
 
-    bounded_nnz = min(20_000_000, max(500_000, int(matrix.nnz) * 25))
+    if not allow_ichol or max_nnz_cap <= 0:
+        return jacobi(matrix)
+
+    bounded_nnz = min(max_nnz_cap, max(500_000, int(matrix.nnz) * 25))
     try:
         return ichol(matrix, max_nnz=bounded_nnz)
     except (ValueError, MemoryError):
@@ -274,9 +393,11 @@ def _run_pymatting_alpha(
     work_rgba: Image.Image,
     work_mask: Image.Image,
     erode_size: int,
+    profile: BgRuntimeProfile | None = None,
 ) -> Image.Image:
-    """Applies PyMatting closed-form matting using the bounded ichol preconditioner."""
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+    """Applies PyMatting closed-form matting using the host-adapted ichol preconditioner."""
+    active_profile = profile or _compute_bg_runtime_profile()
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(active_profile.blas_threads))
     import numpy as np
     from PIL import Image
     from pymatting.alpha.estimate_alpha_cf import estimate_alpha_cf
@@ -307,7 +428,14 @@ def _run_pymatting_alpha(
 
         img_norm = img_array / 255.0
         trimap_norm = trimap / 255.0
-        alpha = estimate_alpha_cf(img_norm, trimap_norm, preconditioner=_bounded_ichol)
+        def _precond(matrix: Any) -> Any:
+            return _bounded_ichol(
+                matrix,
+                max_nnz_cap=active_profile.max_ichol_nnz,
+                allow_ichol=active_profile.allow_ichol,
+            )
+
+        alpha = estimate_alpha_cf(img_norm, trimap_norm, preconditioner=_precond)
         foreground = estimate_foreground_ml(img_norm, alpha)
         stacked = np.clip(stack_images(foreground, alpha) * 255, 0, 255).astype(np.uint8)
         return Image.fromarray(stacked, mode="RGBA")
@@ -341,9 +469,11 @@ def _predict_cutout_alpha_matting(
         if progress_callback is not None:
             progress_callback("Refining edges with alpha matting (first run may take ~1 min)...", 0.8)
 
+        profile = _compute_bg_runtime_profile()
         orig_w, orig_h = rgba_src.size
         total_pixels = max(1, orig_w * orig_h)
-        budgets = list(dict.fromkeys([min(total_pixels, MAX_MATTING_PIXELS), min(total_pixels, MAX_MATTING_PIXELS // 2)]))
+        max_px = profile.matting_pixel_budget
+        budgets = list(dict.fromkeys([min(total_pixels, max_px), min(total_pixels, max_px // 2)]))
 
         used_scaled = False
         for budget in budgets:
@@ -363,7 +493,7 @@ def _predict_cutout_alpha_matting(
                 used_scaled = False
 
             try:
-                matted_rgba = _run_pymatting_alpha(work_rgba, work_mask, erode_size)
+                matted_rgba = _run_pymatting_alpha(work_rgba, work_mask, erode_size, profile)
                 break
             except MemoryError as exc:
                 logger.warning(
