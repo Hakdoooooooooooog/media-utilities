@@ -37,6 +37,8 @@ Write-Host "Building dist\MediaUtilities\MediaUtilities.exe ..." -ForegroundColo
     --collect-data rembg `
     --collect-all onnxruntime `
     --collect-all pypdfium2 `
+    --collect-submodules pdf2docx `
+    --collect-all fitz `
     --recursive-copy-metadata rembg `
     --recursive-copy-metadata pymatting `
     gui.py
@@ -45,6 +47,7 @@ $distDir = Join-Path $PSScriptRoot "dist\MediaUtilities"
 Write-Host "`nBuild complete: $distDir\MediaUtilities.exe" -ForegroundColor Green
 
 if ($Zip) {
+    Start-Sleep -Seconds 2
     $zipOut = Join-Path $PSScriptRoot "dist\MediaUtilities-win64.zip"
     if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
     Compress-Archive -Path "$distDir\*" -DestinationPath $zipOut -CompressionLevel Optimal

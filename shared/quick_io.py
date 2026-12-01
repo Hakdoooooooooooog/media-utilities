@@ -11,12 +11,13 @@ from PIL import Image, ImageGrab
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"}
 PDF_EXTS = {".pdf"}
+DOCX_EXTS = {".docx", ".doc"}
 
 CLIP_DIR = os.path.join(tempfile.gettempdir(), "media_utilities_clip")
 
 
-def classify_paths(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
-    videos, images, pdfs = [], [], []
+def classify_paths(paths: list[str]) -> tuple[list[str], list[str], list[str], list[str]]:
+    videos, images, pdfs, docxs = [], [], [], []
     for raw in paths:
         p = raw.strip().strip('"')
         if not p or not os.path.isfile(p):
@@ -28,7 +29,9 @@ def classify_paths(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
             images.append(os.path.abspath(p))
         elif ext in PDF_EXTS:
             pdfs.append(os.path.abspath(p))
-    return videos, images, pdfs
+        elif ext in DOCX_EXTS:
+            docxs.append(os.path.abspath(p))
+    return videos, images, pdfs, docxs
 
 
 def parse_drop_paths(tk_root, raw_data: str) -> list[str]:
@@ -106,7 +109,6 @@ def copy_image_to_clipboard(image_path: str) -> tuple[bool, str]:
         res = subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         return (res.returncode == 0), ("Copied output image to clipboard." if res.returncode == 0 else res.stderr.strip())
 
-    # Linux fallback (Wayland / X11)
     for cmd in (["wl-copy", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png"]):
         try:
             with open(abs_path, "rb") as f:

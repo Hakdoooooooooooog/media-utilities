@@ -18,7 +18,7 @@ except ImportError:
 
 from builders.bg_remove.remover import remove_image_background
 from builders.compress_video.compress import compress_to_target_size, find_binary
-from builders.pdf_tools.pdf_ops import images_to_pdf, merge_pdfs, pdf_to_images, split_extract_pdf, split_pdf_to_individual_pdfs
+from builders.pdf_tools.pdf_ops import docx_to_pdf, images_to_pdf, merge_pdfs, pdf_to_docx, pdf_to_images, split_extract_pdf, split_pdf_to_individual_pdfs
 from shared.config_store import BASE_DIR, FFMPEG_DIR, load_config_store, normalize_settings, save_config_store
 from shared.job_footer import JobActionBar, JobFooter, JobStatusBar
 from shared.panels.bg_panel import RemoveBgPanel
@@ -32,6 +32,7 @@ from shared.quick_io import (
     reveal_in_file_manager,
 )
 from shared.tool_bootstrap import download_windows_ffmpeg
+from shared.updater import APP_VERSION, ReleaseInfo, UpdateDialog, fetch_latest_release, is_newer_version
 from shared.ui_helpers import _HoverTooltip, _LogStream
 from shared.ui_styles import (
     APP_BG,
@@ -129,7 +130,8 @@ class MediaUtilitiesGUI(_BaseCTk):
         else:
             self.TkdndVersion = None
 
-        self.title("Media Utilities")
+        self.title(f"Media Utilities v{APP_VERSION}")
+        self._latest_release: ReleaseInfo | None = None
         self.geometry("760x475")
         self.minsize(680, 420)
         self.configure(fg_color=APP_BG)
@@ -161,6 +163,7 @@ class MediaUtilitiesGUI(_BaseCTk):
             self.footer.append_log("Tip: install 'tkinterdnd2' to enable drag-and-drop.", "INFO")
         self.footer.append_log("Checking FFmpeg and encoders...", "INFO")
         self.after(120, self._detect_capabilities)
+        self.after(1500, lambda: self._check_for_updates(silent=True))
 
         if initial_files:
             self.after(180, lambda: self._ingest_paths(initial_files, source_label="CLI"))
@@ -172,7 +175,7 @@ class MediaUtilitiesGUI(_BaseCTk):
 
     def _build_ui(self):
         # 1. Slim 30px status bar pinned to very bottom (with Logs modal button)
-        self.status_bar = JobStatusBar(self, add_tooltip=self.add_tooltip)
+        self.status_bar = JobStatusBar(self, add_tooltip=self.add_tooltip, app_version=APP_VERSION, on_check_update=self._on_version_clicked)
         self.status_bar.pack(side="bottom", fill="x")
 
         # 2. Compact 2-row header
@@ -356,8 +359,15 @@ class MediaUtilitiesGUI(_BaseCTk):
         self._ingest_paths(paths, source_label="Dropped")
 
     def _ingest_paths(self, paths: list[str], source_label: str = "Loaded"):
-        videos, images, pdfs = classify_paths(paths)
+        videos, images, pdfs, docxs = classify_paths(paths)
         active = self.tool_var.get()
+
+        if docxs:
+            if active != "PDF Tools":
+                self._on_tool_changed("PDF Tools")
+            self.pdf_panel.load_files(docxs, log_selection=False)
+            self.footer.append_log(f"{source_label}: {len(docxs)} Word file(s) -> DOCX to PDF.", "INFO")
+            return
 
         if videos:
             if active != "Compress Video":
@@ -798,10 +808,56 @@ class MediaUtilitiesGUI(_BaseCTk):
                             files[0], ranges, out_p, out_dir, force, self.footer.update_progress
                         )
                     )
+            elif mode == "PDF to DOCX":
+                self._run_in_thread(
+                    lambda: pdf_to_docx(files[0], out_p, out_dir, force, self.footer.update_progress)
+                )
+            elif mode == "DOCX to PDF":
+                self._run_in_thread(
+                    lambda: docx_to_pdf(files[0], out_p, out_dir, force, self.footer.update_progress)
+                )
             else:
                 self._run_in_thread(
                     lambda: images_to_pdf(files, out_p, out_dir, force, self.footer.update_progress)
                 )
+
+    def _on_version_clicked(self):
+        if self._latest_release is not None and is_newer_version(self._latest_release.version, APP_VERSION):
+            UpdateDialog(self, self._latest_release, on_exit_for_update=self._on_close)
+            return
+        self._check_for_updates(silent=False)
+
+    def _check_for_updates(self, silent: bool = True):
+        if not silent:
+            self.footer.append_log("Checking GitHub for updates...", "INFO")
+
+        def _worker():
+            try:
+                rel = fetch_latest_release(timeout=10)
+            except Exception as exc:
+                if not silent:
+                    self.footer.append_log(f"Update check failed: {exc}", "WARN")
+                return
+
+            if is_newer_version(rel.version, APP_VERSION):
+                self._latest_release = rel
+                self.footer.append_log(
+                    f"Update available: {rel.tag_name} (current v{APP_VERSION}). Click '{rel.tag_name}' in status bar.",
+                    "INFO",
+                )
+                self.after(0, lambda r=rel: self.status_bar.set_update_available(r.tag_name))
+                if not silent:
+                    self.after(0, lambda r=rel: UpdateDialog(self, r, on_exit_for_update=self._on_close))
+            elif not silent:
+                self.footer.append_log(f"You are on the latest version (v{APP_VERSION}).", "OK")
+                self.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "Up to Date", f"Media Utilities v{APP_VERSION} is already the latest release."
+                    ),
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_close(self):
         self._cancel_active_job()

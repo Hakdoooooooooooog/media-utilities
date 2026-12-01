@@ -154,14 +154,20 @@ class JobActionBar(ctk.CTkFrame):
 
 
 class JobStatusBar(ctk.CTkFrame):
-    """Slim pinned bottom status bar with integrated progress line and Log modal button."""
+    """Slim pinned bottom status bar with integrated progress line, version/update pill, and Log modal button."""
 
-    def __init__(self, parent, add_tooltip: Callable):
+    def __init__(
+        self,
+        parent,
+        add_tooltip: Callable,
+        app_version: str = "1.0.4",
+        on_check_update: Callable[[], None] | None = None,
+    ):
         super().__init__(parent, fg_color=SURFACE_BG, corner_radius=0)
         self._app_root = parent
         self._log_lines: list[str] = []
         self._log_modal: _LogModal | None = None
-        self._unread_alert: str | None = None  # "WARN" | "ERR" | None
+        self._unread_alert: str | None = None
 
         self.progress_bar = ctk.CTkProgressBar(
             self, height=3, fg_color=BORDER_SUBTLE, progress_color=DEFAULT_ACCENT, corner_radius=0
@@ -180,7 +186,7 @@ class JobStatusBar(ctk.CTkFrame):
         self.logs_btn = ctk.CTkButton(
             row,
             text="Logs",
-            width=62,
+            width=58,
             height=22,
             font=FONT_MICRO,
             fg_color=SURFACE_ALT,
@@ -191,13 +197,40 @@ class JobStatusBar(ctk.CTkFrame):
             corner_radius=6,
             command=self.open_log_modal,
         )
-        self.logs_btn.pack(side="right", padx=(8, 0))
+        self.logs_btn.pack(side="right", padx=(6, 0))
         add_tooltip(self.logs_btn, "Open Activity Log window (Ctrl+L).")
+
+        self.version_btn = ctk.CTkButton(
+            row,
+            text=f"v{app_version}",
+            width=62,
+            height=22,
+            font=FONT_MICRO,
+            fg_color="transparent",
+            hover_color=SURFACE_ALT,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_MUTED,
+            corner_radius=6,
+            command=on_check_update or (lambda: None),
+        )
+        self.version_btn.pack(side="right", padx=(8, 0))
+        add_tooltip(self.version_btn, "Click to check for updates on GitHub.")
 
         self.pct_label = ctk.CTkLabel(
             row, text="0%", font=FONT_MICRO, text_color=TEXT_MUTED, anchor="e"
         )
         self.pct_label.pack(side="right")
+
+    def set_update_available(self, tag_name: str):
+        self.version_btn.configure(
+            text=f"↑ {tag_name}",
+            width=82,
+            fg_color="#172b4d",
+            hover_color="#1f3b6b",
+            border_color=DEFAULT_ACCENT,
+            text_color="#93c5fd",
+        )
 
     def open_log_modal(self):
         self._unread_alert = None

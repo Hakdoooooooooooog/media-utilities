@@ -5,3 +5,5 @@ rembg[cpu]>=2.0.88
 pillow>=10.0.0
 pypdf>=5.0.0
 pypdfium2>=4.30.0
+pdf2docx>=0.5.8
+pywin32>=306; sys_platform == "win32"

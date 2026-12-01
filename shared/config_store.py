@@ -13,6 +13,14 @@ CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 FFMPEG_DIR = os.path.join(TOOLS_DIR, "ffmpeg")
 
+VALID_PDF_MODES = (
+    "Merge PDFs",
+    "Split / Extract Pages",
+    "Images to PDF",
+    "PDF to DOCX",
+    "DOCX to PDF",
+)
+
 DEFAULT_SETTINGS: dict = {
     "tool": "Compress Video",
     "target_mb": "85",
@@ -68,7 +76,7 @@ def normalize_settings(raw: dict | None) -> dict:
 
     merged["pdf_mode"] = (
         str(merged["pdf_mode"])
-        if str(merged["pdf_mode"]) in ("Merge PDFs", "Split / Extract Pages", "Images to PDF")
+        if str(merged["pdf_mode"]) in VALID_PDF_MODES
         else "Merge PDFs"
     )
     merged["pdf_page_ranges"] = str(merged["pdf_page_ranges"] or "1-3")

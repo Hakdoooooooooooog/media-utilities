@@ -1,9 +1,19 @@
 from collections.abc import Callable
 import os
+import shutil
+import subprocess
 import tempfile
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 SUPPORTED_PDF_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
-PDF_MODES = ["Merge PDFs", "Split / Extract Pages", "Images to PDF"]
+PDF_MODES = [
+    "Merge PDFs",
+    "Split / Extract Pages",
+    "Images to PDF",
+    "PDF to DOCX",
+    "DOCX to PDF",
+]
 EXTRACT_FORMATS = ["1 PDF", "Split PDFs", "PNG", "JPG"]
 EXTRACT_DPI_OPTIONS = ["150", "200", "300"]
 
@@ -100,16 +110,16 @@ def build_pdf_output_path(
     """Returns explicit output path or a distinct per-format folder/file default in <output_dir>/."""
     first_stem = os.path.splitext(os.path.basename(input_paths[0]))[0] if input_paths else "document"
 
-    # Multi-file outputs live in format-specific subfolders so modes never collide
     if mode == "Split / Extract Pages" and extract_format in ("Split PDFs", "PNG", "JPG"):
         if output_path:
             return os.path.abspath(output_path)
         suffix_map = {"Split PDFs": "_split_pdfs", "PNG": "_png", "JPG": "_jpg"}
         return os.path.abspath(os.path.join(output_dir, f"{first_stem}{suffix_map[extract_format]}"))
 
+    default_ext = ".docx" if mode == "PDF to DOCX" else ".pdf"
     if output_path:
         base, ext = os.path.splitext(os.path.abspath(output_path))
-        return f"{base}{ext.lower() or '.pdf'}"
+        return f"{base}{ext.lower() or default_ext}"
 
     os.makedirs(output_dir, exist_ok=True)
     if mode == "Merge PDFs":
@@ -117,6 +127,10 @@ def build_pdf_output_path(
     elif mode == "Split / Extract Pages":
         range_tag = _sanitize_range_tag(page_ranges)
         filename = f"{first_stem}{range_tag or '_extracted'}.pdf"
+    elif mode == "PDF to DOCX":
+        filename = f"{first_stem}.docx"
+    elif mode == "DOCX to PDF":
+        filename = f"{first_stem}.pdf"
     else:
         filename = f"{first_stem}_images.pdf"
 
@@ -207,7 +221,9 @@ def split_extract_pdf(
     if os.path.splitext(input_abs)[1].lower() != ".pdf":
         raise ValueError("Input must be a .pdf file.")
 
-    output_abs = build_pdf_output_path("Split / Extract Pages", [input_abs], output_path, output_dir, "1 PDF")
+    output_abs = build_pdf_output_path(
+        "Split / Extract Pages", [input_abs], output_path, output_dir, "1 PDF", page_ranges
+    )
     if os.path.normcase(input_abs) == os.path.normcase(output_abs):
         raise ValueError("Output path cannot match the input file.")
 
@@ -355,7 +371,7 @@ def pdf_to_images(
                 )
 
             page = doc[page_idx]
-            bitmap = page.render(scale=scale)
+            bitmap = page.render(scale=scale)  # type: ignore[arg-type]
             pil_img = bitmap.to_pil()
             try:
                 fd, temp_path = tempfile.mkstemp(suffix=ext, dir=dest_dir)
@@ -384,6 +400,170 @@ def pdf_to_images(
 
     print(f"Rendered {len(saved_paths)} page(s) as {fmt_upper} ({dpi} DPI) -> '{dest_dir}'")
     return saved_paths
+
+
+def pdf_to_docx(
+    input_path: str,
+    output_path: str | None = None,
+    output_dir: str = "pdf_out",
+    force: bool = False,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> str:
+    """Converts a digital PDF file into an editable Word (.docx) document using pdf2docx."""
+    input_abs = os.path.abspath(input_path)
+    if not os.path.isfile(input_abs):
+        raise FileNotFoundError(f"PDF not found: {input_path}")
+    if os.path.splitext(input_abs)[1].lower() != ".pdf":
+        raise ValueError("Input must be a .pdf file.")
+
+    output_abs = build_pdf_output_path("PDF to DOCX", [input_abs], output_path, output_dir)
+    if os.path.exists(output_abs) and not force:
+        raise FileExistsError(
+            f"Output already exists: '{output_abs}'. Enable Overwrite to replace."
+        )
+
+    try:
+        from pdf2docx import Converter
+    except ImportError as exc:
+        raise RuntimeError(
+            "PDF to DOCX requires 'pdf2docx'. Install with: uv pip install pdf2docx"
+        ) from exc
+
+    dest_dir = os.path.dirname(output_abs) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(suffix=".docx", dir=dest_dir)
+    os.close(fd)
+
+    if progress_callback is not None:
+        progress_callback("Converting PDF to DOCX...", 0.25)
+
+    cv = Converter(input_abs)
+    try:
+        cv.convert(temp_path)
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+    finally:
+        cv.close()
+
+    os.replace(temp_path, output_abs)
+
+    if progress_callback is not None:
+        progress_callback("Completed", 1.0)
+
+    out_kb = os.path.getsize(output_abs) / 1024
+    print(f"Converted PDF to DOCX -> '{output_abs}' ({out_kb:.1f} KB)")
+    return output_abs
+
+
+def _find_libreoffice() -> str | None:
+    for candidate in ("soffice", "libreoffice"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    if os.name == "nt":
+        for root in (os.environ.get("PROGRAMFILES", ""), os.environ.get("PROGRAMFILES(X86)", "")):
+            if not root:
+                continue
+            exe = os.path.join(root, "LibreOffice", "program", "soffice.exe")
+            if os.path.isfile(exe):
+                return exe
+    return None
+
+
+def docx_to_pdf(
+    input_path: str,
+    output_path: str | None = None,
+    output_dir: str = "pdf_out",
+    force: bool = False,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> str:
+    """Converts a Word (.docx) document to PDF via Microsoft Word COM (Windows) or LibreOffice."""
+    input_abs = os.path.abspath(input_path)
+    if not os.path.isfile(input_abs):
+        raise FileNotFoundError(f"DOCX not found: {input_path}")
+    if os.path.splitext(input_abs)[1].lower() not in (".docx", ".doc"):
+        raise ValueError("Input must be a .docx (or .doc) file.")
+
+    output_abs = build_pdf_output_path("DOCX to PDF", [input_abs], output_path, output_dir)
+    if os.path.exists(output_abs) and not force:
+        raise FileExistsError(
+            f"Output already exists: '{output_abs}'. Enable Overwrite to replace."
+        )
+
+    dest_dir = os.path.dirname(output_abs) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+
+    if progress_callback is not None:
+        progress_callback("Converting DOCX to PDF...", 0.25)
+
+    # Strategy 1: Microsoft Word COM on Windows (exact layout fidelity, no extra heavy runtime)
+    word_err: Exception | None = None
+    if os.name == "nt":
+        try:
+            import pythoncom  # type: ignore[import-not-found]
+            import win32com.client  # type: ignore[import-not-found]
+
+            pythoncom.CoInitialize()
+            word = None
+            doc = None
+            try:
+                word = win32com.client.DispatchEx("Word.Application")
+                word.Visible = False
+                word.DisplayAlerts = 0
+                doc = word.Documents.Open(input_abs, ReadOnly=True)
+                fd, temp_pdf = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
+                os.close(fd)
+                try:
+                    doc.SaveAs(os.path.abspath(temp_pdf), FileFormat=17)  # 17 = wdFormatPDF
+                    os.replace(temp_pdf, output_abs)
+                except BaseException:
+                    if os.path.exists(temp_pdf):
+                        os.remove(temp_pdf)
+                    raise
+            finally:
+                if doc is not None:
+                    doc.Close(False)
+                if word is not None:
+                    word.Quit()
+                pythoncom.CoUninitialize()
+
+            if progress_callback is not None:
+                progress_callback("Completed", 1.0)
+            out_kb = os.path.getsize(output_abs) / 1024
+            print(f"Converted DOCX to PDF (Word) -> '{output_abs}' ({out_kb:.1f} KB)")
+            return output_abs
+        except Exception as exc:
+            word_err = exc
+
+    # Strategy 2: LibreOffice headless CLI fallback
+    soffice = _find_libreoffice()
+    if soffice:
+        with tempfile.TemporaryDirectory(prefix="media_util_lo_") as tmp_dir:
+            res = subprocess.run(
+                [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmp_dir, input_abs],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=_NO_WINDOW,
+            )
+            stem = os.path.splitext(os.path.basename(input_abs))[0]
+            produced = os.path.join(tmp_dir, f"{stem}.pdf")
+            if res.returncode != 0 or not os.path.isfile(produced):
+                raise RuntimeError(f"LibreOffice conversion failed: {res.stderr.strip() or res.stdout.strip()}")
+            shutil.move(produced, output_abs)
+
+        if progress_callback is not None:
+            progress_callback("Completed", 1.0)
+        out_kb = os.path.getsize(output_abs) / 1024
+        print(f"Converted DOCX to PDF (LibreOffice) -> '{output_abs}' ({out_kb:.1f} KB)")
+        return output_abs
+
+    hint = f" (Word COM error: {word_err})" if word_err else ""
+    raise RuntimeError(
+        "DOCX to PDF requires either Microsoft Word (with pywin32) or LibreOffice installed." + hint
+    )
 
 
 def images_to_pdf(
