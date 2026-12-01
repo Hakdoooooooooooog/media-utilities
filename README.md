@@ -7,7 +7,7 @@ A local desktop utility suite built with Python and CustomTkinter for target-siz
 - **Modular Desktop GUI (`gui.py` + `shared/`):**
   - Switch between **Compress Video**, **Remove BG**, and **PDF Tools** from the **MODE** dropdown (click to open, `Up` / `Down` + `Enter` to pick, `Esc` to close).
   - Compact, text-only file details (size, duration, resolution, page count) instead of thumbnail previews.
-  - Drag and drop files onto the window (`tkinterdnd2`), paste files or images from the clipboard (`Ctrl+V`), or pass file paths on the command line (including via `SendTo_MediaUtilities.bat`).
+  - Drag and drop files onto the window (`tkinterdnd2`), paste files or images from the clipboard (`Ctrl+V`), or pass file paths on the command line.
   - Keyboard shortcuts: `Ctrl+Enter` to run, `Esc` to cancel an active job, `Ctrl+V` to paste, `Ctrl+L` to open the Activity Log modal.
   - Persistent user settings and profiles (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) with live `Saved` / `● Modified` status and auto-save to `config.json`.
   - Background worker threading with live progress bar, completion/error theme states, **Reveal Output** in the file manager, hover tooltips, and a popout Activity Log (`Copy All` / `Clear`).
@@ -65,8 +65,7 @@ utilities/
 ├── config.json                     # Auto-generated user settings & profiles (gitignored)
 ├── gui.py                          # Main CustomTkinter application entry point
 ├── README.md
-├── requirements.txt                # Python package dependencies
-└── SendTo_MediaUtilities.bat       # Windows shell:sendto launcher
+└── requirements.txt                # Python package dependencies
 ```
 
 ## Prerequisites
@@ -151,8 +150,7 @@ utilities/
 
    On first launch, `config.json` is created automatically with a `Default` profile.
 
-6. **Optional Windows integration & portable `.exe` build:**
-   - **Send To menu:** Copy `SendTo_MediaUtilities.bat` (or a shortcut to it) into `shell:sendto` (update `REPO_DIR` if using a shortcut outside the repo) to send files directly from Explorer.
+6. **Optional portable `.exe` build & CI/CD:**
    - **Portable `.exe`:** From PowerShell, run `.\build_exe.ps1` (or `.\build_exe.ps1 -Zip`). From Git Bash / UCRT64, run `powershell -ExecutionPolicy Bypass -File ./build_exe.ps1` (add `-Zip` to also create `dist\MediaUtilities-win64.zip`).
    - **GitHub Actions CI/CD:** Pushing to `main` or opening a PR builds `MediaUtilities-win64.zip` + `.sha256` as a workflow artifact via [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml). Pushing a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) publishes them to a GitHub Release.
 
