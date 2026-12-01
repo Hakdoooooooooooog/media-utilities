@@ -7,8 +7,10 @@ A local desktop utility suite built with Python and CustomTkinter for target-siz
 - **Modular Desktop GUI (`gui.py` + `shared/`):**
   - Switch between **Compress Video**, **Remove BG**, and **PDF Tools** from the **MODE** dropdown (click to open, `Up` / `Down` + `Enter` to pick, `Esc` to close).
   - Compact, text-only file details (size, duration, resolution, page count) instead of thumbnail previews.
+  - Drag and drop files onto the window (`tkinterdnd2`), paste files or images from the clipboard (`Ctrl+V`), or pass file paths on the command line (including via `SendTo_MediaUtilities.bat`).
+  - Keyboard shortcuts: `Ctrl+Enter` to run, `Esc` to cancel an active job, `Ctrl+V` to paste, `Ctrl+L` to open the Activity Log modal.
   - Persistent user settings and profiles (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) with live `Saved` / `● Modified` status and auto-save to `config.json`.
-  - Background worker threading with live progress bar, completion/error theme states, hover tooltips, and an Activity Log.
+  - Background worker threading with live progress bar, completion/error theme states, **Reveal Output** in the file manager, hover tooltips, and a popout Activity Log (`Copy All` / `Clear`).
 - **Target-Size MP4 Compression (`builders/compress_video/compress.py`):**
   - Compresses videos to a specific target file size (MB) with a 5% container overhead buffer.
   - Supports CPU (`libx264`, `libx265`) and automatic hardware encoder detection (`NVENC`, `AMF`, `QSV`).
@@ -16,7 +18,7 @@ A local desktop utility suite built with Python and CustomTkinter for target-siz
   - Outputs to `compressed/<name>_compressed.mp4` by default.
 - **Local Image Background Removal (`builders/bg_remove/remover.py`):**
   - Removes backgrounds locally using `rembg` and `Pillow` with lazy model loading for fast application startup.
-  - Supports `u2netp`, `u2net`, and `isnet-general-use` models, optional alpha matting, and transparent or solid-color backdrops (`Transparent`, `White`, `Black`, `Green`).
+  - Supports batch queues, **Copy Result** / **Auto-Copy Result** to the clipboard, `u2netp`, `u2net`, and `isnet-general-use` models, optional alpha matting, and transparent or solid-color backdrops (`Transparent`, `White`, `Black`, `Green`).
   - Caches downloaded `.onnx` model weights inside the project folder (`.u2net/`) rather than the user home directory.
   - Outputs atomically to `bg_removed/<name>_nobg.png` by default.
 - **PDF Tools (`builders/pdf_tools/pdf_ops.py`):**
@@ -52,21 +54,25 @@ utilities/
 │   ├── __init__.py
 │   ├── config_store.py             # Persistent settings & profile management (config.json)
 │   ├── dropdown_select.py          # SelectDropdown (single-select) & CheckDropdown (multi-select)
-│   ├── job_footer.py               # Run/Cancel/Open Folder controls, progress & activity log
+│   ├── job_footer.py               # Run/Cancel/Reveal Output/Logs controls & popout log modal
 │   ├── profile_bar.py              # Profile selector & CRUD actions
+│   ├── quick_io.py                 # Drag-and-drop parsing, clipboard IO & file manager reveal
+│   ├── tool_bootstrap.py           # Windows FFmpeg/FFprobe auto-download helper
 │   ├── ui_helpers.py               # Hover tooltips & log stream
 │   └── ui_styles.py                # Theme colors, tuple font specs & card helpers
 ├── .gitignore
+├── build_exe.ps1                   # PyInstaller script for portable Windows .exe (-Zip optional)
 ├── config.json                     # Auto-generated user settings & profiles (gitignored)
 ├── gui.py                          # Main CustomTkinter application entry point
 ├── README.md
-└── requirements.txt                # Python package dependencies
+├── requirements.txt                # Python package dependencies
+└── SendTo_MediaUtilities.bat       # Windows shell:sendto launcher
 ```
 
 ## Prerequisites
 
 - **Python 3.11 – 3.14** with Tkinter (bundled with the python.org installers; on Linux install `python3-tk`)
-- **FFmpeg & FFprobe** installed and available in your system `PATH` (required for video probing and compression). Install with `winget install Gyan.FFmpeg`, `brew install ffmpeg`, or `sudo apt install ffmpeg`
+- **FFmpeg & FFprobe** installed and available in your system `PATH` (required for video probing and compression). On Windows, if missing at startup, the app can auto-download them locally; otherwise install with `winget install Gyan.FFmpeg`, `brew install ffmpeg`, or `sudo apt install ffmpeg`
 - [`uv`](https://docs.astral.sh/uv/) (recommended) or standard `pip`
 - Internet access on first use of **Remove BG** (downloads the selected model into `.u2net/`)
 
@@ -145,6 +151,10 @@ utilities/
 
    On first launch, `config.json` is created automatically with a `Default` profile.
 
+6. **Optional Windows integration & portable `.exe` build:**
+   - **Send To menu:** Copy `SendTo_MediaUtilities.bat` (or a shortcut to it) into `shell:sendto` (update `REPO_DIR` if using a shortcut outside the repo) to send files directly from Explorer.
+   - **Portable `.exe`:** Run `.\build_exe.ps1` (or `.\build_exe.ps1 -Zip`) from PowerShell to build `dist\MediaUtilities\MediaUtilities.exe` with PyInstaller.
+
 ## Sample Usage
 
 ### 1. Launch the Unified GUI
@@ -162,9 +172,9 @@ Run `python gui.py` (see [Setup](#setup--installation) step 5).
 #### Background Removal Workflow
 
 1. Select **Remove BG** in the **MODE** dropdown.
-2. Click **Browse** to select an image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tiff`). The output defaults to `bg_removed/<name>_nobg.png`.
+2. Click **Browse**, drop image(s) onto the window, or press `Ctrl+V` to queue images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tiff`). The output defaults to `bg_removed/<name>_nobg.png`.
 3. Select a **Model** (`u2netp` for fast cutouts, `u2net` or `isnet-general-use` for finer detail) and **Backdrop** (`Transparent`, `White`, `Black`, or `Green`).
-4. Optionally enable **Alpha Matting** for fine edge refinement or **Force Overwrite**.
+4. Optionally enable **Alpha Matting**, **Auto-Copy Result** (clipboard), or **Force Overwrite**, or click **Copy Result** after processing.
 5. Click **Remove BG**. Model weights download automatically into `.u2net/` on first run.
 
 #### PDF Tools Workflow
