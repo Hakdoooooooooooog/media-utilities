@@ -48,11 +48,36 @@ def test_classify_paths_includes_tif(tmp_path) -> None:
     assert docxs == [os.path.abspath(str(docx))]
 
 
-def test_reveal_in_file_manager_missing_dir_does_not_create(tmp_path) -> None:
+def test_reveal_in_file_manager_missing_dir_does_not_create(monkeypatch, tmp_path) -> None:
+    def _fail_launch(*_args, **_kwargs) -> None:
+        raise AssertionError("File manager should not be launched for a missing directory")
+
+    monkeypatch.setattr(os, "startfile", _fail_launch, raising=False)
+    monkeypatch.setattr("shared.quick_io.subprocess.Popen", _fail_launch)
+
     missing = tmp_path / "never_created"
     ok, _msg = reveal_in_file_manager(str(missing), str(missing))
     assert ok is False
     assert not missing.exists()
+
+
+def test_reveal_in_file_manager_missing_file_opens_existing_parent(monkeypatch, tmp_path) -> None:
+    launched: list[str] = []
+
+    def _capture_startfile(path: str) -> None:
+        launched.append(os.path.abspath(path))
+
+    def _capture_popen(cmd, *_args, **_kwargs) -> None:
+        launched.append(os.path.abspath(cmd[-1]))
+
+    monkeypatch.setattr(os, "startfile", _capture_startfile, raising=False)
+    monkeypatch.setattr("shared.quick_io.subprocess.Popen", _capture_popen)
+
+    missing_file = tmp_path / "output.pdf"
+    fallback_dir = tmp_path / "missing_fallback"
+    ok, _msg = reveal_in_file_manager(str(missing_file), str(fallback_dir))
+    assert ok is True
+    assert launched == [os.path.abspath(str(tmp_path))]
 
 
 def test_cleanup_clipboard_temp_files(monkeypatch, tmp_path) -> None:

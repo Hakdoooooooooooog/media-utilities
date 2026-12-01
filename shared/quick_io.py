@@ -275,11 +275,18 @@ def reveal_in_file_manager(file_path: str | None, fallback_dir: str) -> tuple[bo
     elif cleaned_target and os.path.isdir(cleaned_target):
         folder = os.path.abspath(cleaned_target)
     else:
-        candidate = os.path.dirname(os.path.abspath(cleaned_target)) if cleaned_target else ""
+        abs_target = os.path.abspath(cleaned_target) if cleaned_target else ""
+        abs_fallback = os.path.abspath(cleaned_fallback) if cleaned_fallback else ""
+        is_distinct_file_target = bool(
+            abs_target
+            and os.path.splitext(abs_target)[1]
+            and (not abs_fallback or os.path.normcase(abs_target) != os.path.normcase(abs_fallback))
+        )
+        candidate = os.path.dirname(abs_target) if is_distinct_file_target else ""
         if candidate and os.path.isdir(candidate):
             folder = candidate
-        elif cleaned_fallback and os.path.isdir(cleaned_fallback):
-            folder = os.path.abspath(cleaned_fallback)
+        elif abs_fallback and os.path.isdir(abs_fallback):
+            folder = abs_fallback
         else:
             return False, "Output folder does not exist yet."
 
