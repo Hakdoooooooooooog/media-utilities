@@ -80,6 +80,32 @@ def test_reveal_in_file_manager_missing_file_opens_existing_parent(monkeypatch, 
     assert launched == [os.path.abspath(str(tmp_path))]
 
 
+def test_reveal_in_file_manager_existing_file_with_spaces_windows(monkeypatch, tmp_path) -> None:
+    calls: list[tuple[object, dict]] = []
+
+    def _capture_popen(cmd, *args, **kwargs) -> None:
+        calls.append((cmd, kwargs))
+
+    explorer_bin = r"C:\Windows\explorer.exe"
+    monkeypatch.setattr("shared.quick_io.os.name", "nt")
+    monkeypatch.setattr("shared.quick_io.resolve_system_binary", lambda _name: explorer_bin)
+    monkeypatch.setattr("shared.quick_io.subprocess.Popen", _capture_popen)
+
+    out_dir = tmp_path / "My Folder"
+    out_dir.mkdir()
+    out_file = out_dir / "my result_nobg.png"
+    out_file.write_bytes(b"png")
+
+    ok, _msg = reveal_in_file_manager(str(out_file), str(tmp_path))
+    assert ok is True
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert isinstance(cmd, str)
+    assert f'/select,"{os.path.abspath(str(out_file))}"' in cmd
+    assert '"/select,' not in cmd
+    assert kwargs.get("executable") == explorer_bin
+
+
 def test_cleanup_clipboard_temp_files(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("shared.quick_io.CLIP_DIR", str(tmp_path))
     old_file = tmp_path / "clipboard_old.png"

@@ -341,11 +341,8 @@ class RemoveBgPanel(BaseToolPanel):
                 self.copy_out_btn.configure(state="normal", text="Copy Result")
                 self._log(msg, "OK" if ok else "WARN")
 
-            try:
-                if self.winfo_exists():
-                    self.after(0, _done)
-            except tk.TclError:
-                pass
+            with contextlib.suppress(tk.TclError, RuntimeError):
+                self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -387,9 +384,12 @@ class RemoveBgPanel(BaseToolPanel):
             self._custom_output = False
             self.queued_files = []
             self._show_single_input_mode()
-            self.input_var.set(combined[0])
-            if not self._custom_output:
+            self._suppress = True
+            try:
+                self.input_var.set(combined[0])
                 self.output_var.set(self.default_output_for(combined[0]))
+            finally:
+                self._suppress = False
             self.set_input_preview(combined[0])
             if log_selection:
                 self._log(f"Image: {os.path.basename(combined[0])}", "INFO")
@@ -431,11 +431,18 @@ class RemoveBgPanel(BaseToolPanel):
         self.set_input_preview(None)
         self._clear_output_preview()
 
+    @staticmethod
+    def _clear_label_image(label: ctk.CTkLabel, text: str) -> None:
+        # CTkLabel._update_image() leaves the prior Tcl photoimage bound when image=None.
+        with contextlib.suppress(tk.TclError):
+            label._label.configure(image="")
+        label.configure(image=None, text=text)
+
     def _clear_output_preview(self) -> None:
         self._out_thumb_gen += 1
-        self._out_thumb = None
         self._last_result_path = None
-        self.out_preview_lbl.configure(image=None, text="Output")
+        self._clear_label_image(self.out_preview_lbl, "Output")
+        self._out_thumb = None
         self.copy_out_btn.configure(state="disabled")
 
     def _load_preview_async(
@@ -472,17 +479,20 @@ class RemoveBgPanel(BaseToolPanel):
                     return
                 if canvas is not None:
                     ctk_img = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=THUMB_SIZE)
+                    target_lbl = self.out_preview_lbl if is_output else self.in_preview_lbl
+                    target_lbl.configure(image=ctk_img)
+                    target_lbl.configure(text="")
                     if is_output:
                         self._out_thumb = ctk_img
-                        self.out_preview_lbl.configure(image=ctk_img, text="")
                     else:
                         self._in_thumb = ctk_img
-                        self.in_preview_lbl.configure(image=ctk_img, text="")
                 else:
                     if is_output:
-                        self.out_preview_lbl.configure(image=None, text="Output")
+                        self._clear_label_image(self.out_preview_lbl, "Output")
+                        self._out_thumb = None
                     else:
-                        self.in_preview_lbl.configure(image=None, text="Input")
+                        self._clear_label_image(self.in_preview_lbl, "Input")
+                        self._in_thumb = None
 
                 color = DONE_TEXT if is_output else TEXT_SECONDARY
                 if w > 0:
@@ -492,9 +502,8 @@ class RemoveBgPanel(BaseToolPanel):
                     self.info_label.configure(text=note or os.path.basename(abs_path), text_color=color)
 
             try:
-                if self.winfo_exists():
-                    self.after(0, _apply)
-            except tk.TclError:
+                self.after(0, _apply)
+            except (tk.TclError, RuntimeError):
                 if canvas is not None:
                     canvas.close()
 
@@ -503,8 +512,8 @@ class RemoveBgPanel(BaseToolPanel):
     def set_input_preview(self, image_path: str | None, note: str | None = None) -> None:
         if not image_path or not os.path.isfile(image_path):
             self._in_thumb_gen += 1
+            self._clear_label_image(self.in_preview_lbl, "Input")
             self._in_thumb = None
-            self.in_preview_lbl.configure(image=None, text="Input")
             self.info_label.configure(text=note or "No image selected", text_color=TEXT_MUTED)
             return
 
