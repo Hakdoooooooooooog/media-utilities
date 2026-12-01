@@ -1,12 +1,13 @@
-from datetime import datetime
+from __future__ import annotations
+
 import ctypes
 import json
 import os
-import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from datetime import datetime
+
 import customtkinter as ctk
 
 try:
@@ -18,29 +19,56 @@ except ImportError:
     TkinterDnD = None
     _HAS_DND = False
 
+import contextlib
+
 from builders.bg_remove.remover import remove_image_background
-from builders.compress_video.compress import compress_to_target_size, find_binary
-from builders.pdf_tools.pdf_ops import docx_to_pdf, images_to_pdf, merge_pdfs, pdf_to_docx, pdf_to_images, split_extract_pdf, split_pdf_to_individual_pdfs
-from shared.config_store import BASE_DIR, FFMPEG_DIR, load_config_store, normalize_settings, save_config_store
+from builders.compress_video.compress import (
+    compress_to_target_size,
+    detect_gpu_encoder,
+    find_binary,
+    test_encoder,
+)
+from builders.pdf_tools.pdf_ops import (
+    docx_to_pdf,
+    images_to_pdf,
+    merge_pdfs,
+    pdf_to_docx,
+    pdf_to_images,
+    split_extract_pdf,
+    split_pdf_to_individual_pdfs,
+)
+from shared.config_store import (
+    load_config_store_with_status,
+    normalize_settings,
+    save_config_store,
+)
+from shared.constants import ToolMode
+from shared.dialogs import show_error
 from shared.job_footer import JobActionBar, JobFooter, JobStatusBar
-from shared.panels.bg_panel import RemoveBgPanel
-from shared.panels.compress_panel import CompressVideoPanel
-from shared.panels.pdf_panel import PdfToolsPanel
+from shared.job_runner import JobCancelledError, JobRunner
+from shared.logging_setup import LOG_LEVEL_OK, UiLogRecord, configure_logging, get_logger
+from shared.panels.bg_panel import BgJobSpec, RemoveBgPanel
+from shared.panels.compress_panel import CompressJobSpec, CompressVideoPanel
+from shared.panels.pdf_panel import PdfJobSpec, PdfToolsPanel
+from shared.paths import APP_PATHS
 from shared.profile_bar import ProfileBar
 from shared.quick_io import (
     classify_paths,
+    cleanup_clipboard_temp_files,
     grab_clipboard_files,
     parse_drop_paths,
     reveal_in_file_manager,
 )
 from shared.tool_bootstrap import download_windows_ffmpeg
-from shared.updater import APP_VERSION, ReleaseInfo, UpdateDialog, fetch_latest_release, is_newer_version
-from shared.ui_helpers import _HoverTooltip, _LogStream
+from shared.ui_helpers import _HoverTooltip
 from shared.ui_styles import (
     APP_BG,
     BORDER_SUBTLE,
     DEFAULT_ACCENT,
     DEFAULT_ACCENT_HOVER,
+    DONE_TEXT,
+    DROP_HIGHLIGHT,
+    ERR_TEXT,
     FONT_MICRO,
     FONT_SMALL_BOLD,
     FONT_SUBTITLE,
@@ -51,17 +79,22 @@ from shared.ui_styles import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
 )
+from shared.updater import (
+    UpdateDialog,
+    fetch_latest_release,
+    fetch_release_history,
+    get_app_version,
+    is_newer_version,
+)
+from shared.updater_core import ReleaseInfo
+from shared.validators import clean_path
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+logger = get_logger(__name__)
 
-DEFAULT_COMPRESS_DIR = os.path.join(BASE_DIR, "compressed")
-DEFAULT_BG_DIR = os.path.join(BASE_DIR, "bg_removed")
-DEFAULT_PDF_DIR = os.path.join(BASE_DIR, "pdf_out")
-
-TOOL_MODES: list[str] = ["Compress Video", "Remove BG", "PDF Tools"]
+TOOL_MODES: list[str] = [m.value for m in ToolMode]
 
 
 class _EncoderBadges(ctk.CTkFrame):
@@ -93,31 +126,34 @@ class _EncoderBadges(ctk.CTkFrame):
         self.hevc_badge.pack(side="left")
         add_tooltip(self.hevc_badge, "HEVC (H.265) encoder availability.")
 
-    def set_gpu(self, label: str | None, active: bool):
-        if not label:
+    def update_state(
+        self, gpu_label: str | None, gpu_active: bool, hevc_supported: bool, hevc_active: bool
+    ) -> None:
+        if not gpu_label:
             self.gpu_badge.configure(text="GPU: Off", text_color=TEXT_MUTED)
-        elif active:
-            self.gpu_badge.configure(text=f"GPU: {label}", text_color="#60a5fa")
+        elif gpu_active:
+            self.gpu_badge.configure(text=f"GPU: {gpu_label}", text_color="#60a5fa")
         else:
-            self.gpu_badge.configure(text=f"GPU: {label.split()[0]} (Off)", text_color=TEXT_SECONDARY)
+            self.gpu_badge.configure(text=f"GPU: {gpu_label.split()[0]} (Off)", text_color=TEXT_SECONDARY)
 
-    def set_hevc(self, supported: bool, active: bool):
-        if not supported:
+        if not hevc_supported:
             self.hevc_badge.configure(text="HEVC: N/A", text_color=TEXT_MUTED)
-        elif active:
+        elif hevc_active:
             self.hevc_badge.configure(text="HEVC: On", text_color="#60a5fa")
         else:
-            self.hevc_badge.configure(text="HEVC: Ready", text_color="#56d364")
+            self.hevc_badge.configure(text="HEVC: Ready", text_color=DONE_TEXT)
 
-    def set_unavailable(self):
-        self.gpu_badge.configure(text="GPU: N/A", text_color="#f87171")
-        self.hevc_badge.configure(text="HEVC: N/A", text_color="#f87171")
+    def set_unavailable(self) -> None:
+        self.gpu_badge.configure(text="GPU: N/A", text_color=ERR_TEXT)
+        self.hevc_badge.configure(text="HEVC: N/A", text_color=ERR_TEXT)
 
 
 if _HAS_DND and TkinterDnD is not None:
+
     class _BaseCTk(ctk.CTk, TkinterDnD.DnDWrapper):  # type: ignore[misc]
         pass
 else:
+
     class _BaseCTk(ctk.CTk):
         pass
 
@@ -128,42 +164,48 @@ def _asset_path(rel_path: str) -> str:
         cand = os.path.join(meipass, rel_path)
         if os.path.isfile(cand):
             return cand
-    return os.path.join(BASE_DIR, rel_path)
+    return os.path.join(APP_PATHS.install_dir, rel_path)
 
 
 class MediaUtilitiesGUI(_BaseCTk):
     def __init__(self, initial_files: list[str] | None = None):
         super().__init__()
+        _, self._ui_log_queue, self._log_file_path = configure_logging(APP_PATHS.logs_dir)
+
         if _HAS_DND and TkinterDnD is not None:
             try:
                 self.TkdndVersion = TkinterDnD._require(self)
-            except Exception:
+            except Exception as exc:
+                logger.warning("TkDnD init failed: %s", exc)
                 self.TkdndVersion = None
         else:
             self.TkdndVersion = None
 
         if os.name == "nt":
-            try:
+            with contextlib.suppress(Exception):
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MediaUtilities.Desktop.App")
-            except Exception:
-                pass
-        self.title(f"Media Utilities v{APP_VERSION}")
+
+        app_ver = get_app_version()
+        self.title(f"Media Utilities v{app_ver}")
         self._apply_app_icon()
         self._latest_release: ReleaseInfo | None = None
-        self.geometry("760x475")
-        self.minsize(680, 420)
+        self._release_history: list[ReleaseInfo] = []
+        self.geometry("960x540")
+        self.minsize(800, 450)
         self.configure(fg_color=APP_BG)
 
-        self._tooltips: list[_HoverTooltip] = []
         self._save_timer: str | None = None
         self._scroll_sync_timer: str | None = None
+        self._queue_poll_timer: str | None = None
         self._loading = False
-        self._running = False
-        self._last_output_path: str | None = None
-        self._cancel_event = threading.Event()
-        self._active_procs: set[subprocess.Popen] = set()
-        self._active_procs_lock = threading.Lock()
-        self._config_data = load_config_store()
+        self._closing = False
+        self._last_output_paths: dict[str, str | None] = {m: None for m in TOOL_MODES}
+
+        self._progress_lock = threading.Lock()
+        self._pending_progress: tuple[str, float] | None = None
+        self.job_runner = JobRunner()
+
+        self._config_data, config_notice = load_config_store_with_status()
         self.tool_var = tk.StringVar(value=self._config_data["last_settings"]["tool"])
 
         self.ffmpeg_bin: str | None = None
@@ -171,7 +213,7 @@ class MediaUtilitiesGUI(_BaseCTk):
         self.has_libx265 = False
         self.gpu_encoders: dict[bool, tuple[str, str] | None] = {False: None, True: None}
 
-        self._build_ui()
+        self._build_ui(app_ver)
         self._bind_shortcuts_and_dnd()
         self._last_saved_settings = normalize_settings(self._config_data["last_settings"])
         self._last_written_json = json.dumps(self._config_data, sort_keys=True)
@@ -179,51 +221,128 @@ class MediaUtilitiesGUI(_BaseCTk):
         self.flush_config(quiet=True)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._schedule_queue_poll()
+
+        cleanup_clipboard_temp_files(max_age_hours=24.0)
+        if config_notice:
+            self._emit_log(config_notice, "WARN")
         if not self.TkdndVersion:
-            self.footer.append_log("Tip: install 'tkinterdnd2' to enable drag-and-drop.", "INFO")
-        self.footer.append_log("Checking FFmpeg and encoders...", "INFO")
+            self._emit_log("Tip: install 'tkinterdnd2' to enable drag-and-drop.", "INFO")
+        storage_mode = "Portable" if APP_PATHS.is_portable else "User AppData"
+        self._emit_log(f"Storage mode: {storage_mode} ({APP_PATHS.data_dir})", "INFO")
+        self._emit_log("Checking FFmpeg and encoders...", "INFO")
+
         self.after(120, self._detect_capabilities)
         self.after(1500, lambda: self._check_for_updates(silent=True))
 
         if initial_files:
             self.after(180, lambda: self._ingest_paths(initial_files, source_label="CLI"))
 
-    def add_tooltip(self, widgets, text: str):
+    def add_tooltip(self, widgets, text: str) -> None:
         targets = widgets if isinstance(widgets, list) else [widgets]
         for w in targets:
-            self._tooltips.append(_HoverTooltip(w, text))
+            _HoverTooltip(w, text)
 
-    def _apply_app_icon(self):
+    def _apply_app_icon(self) -> None:
         ico_path = _asset_path(os.path.join("assets", "app_icon.ico"))
         png_path = _asset_path(os.path.join("assets", "app_icon.png"))
         if os.name == "nt" and os.path.isfile(ico_path):
-            def _set_ico():
+            def _set_ico() -> None:
                 try:
-                    self.iconbitmap(ico_path)
-                except Exception:
+                    if self.winfo_exists():
+                        self.iconbitmap(ico_path)
+                except tk.TclError:
                     pass
+
             _set_ico()
-            # CustomTkinter reapplies its default icon ~200ms after init on Windows
             self.after(220, _set_ico)
         elif os.path.isfile(png_path):
             try:
                 self._app_icon_img = tk.PhotoImage(file=png_path)
                 self.wm_iconphoto(True, self._app_icon_img)
-            except Exception:
+            except tk.TclError:
                 pass
 
-    def _build_ui(self):
-        # 1. Slim 30px status bar pinned to very bottom (with Logs modal button)
-        self.status_bar = JobStatusBar(self, add_tooltip=self.add_tooltip, app_version=APP_VERSION, on_check_update=self._on_version_clicked)
+    def _emit_log(self, text: str, level: str = "INFO") -> None:
+        lvl = level.upper()
+        if lvl == "ERR":
+            logger.error("%s", text)
+        elif lvl == "WARN":
+            logger.warning("%s", text)
+        elif lvl == "OK":
+            logger.log(LOG_LEVEL_OK, "%s", text)
+        else:
+            logger.info("%s", text)
+
+    def _enqueue_progress(self, label: str, fraction: float) -> None:
+        with self._progress_lock:
+            self._pending_progress = (label, min(max(fraction, 0.0), 1.0))
+
+    def _schedule_queue_poll(self) -> None:
+        if self._closing:
+            return
+        self._queue_poll_timer = self.after(60, self._drain_ui_queues)
+
+    def _drain_ui_queues(self) -> None:
+        self._queue_poll_timer = None
+        if self._closing or not self.winfo_exists():
+            return
+
+        drained = 0
+        while drained < 100:
+            try:
+                rec: UiLogRecord = self._ui_log_queue.get_nowait()
+            except Exception:
+                break
+            self.status_bar.append_log_now(rec.message, rec.level, rec.timestamp)
+            drained += 1
+
+        with self._progress_lock:
+            prog = self._pending_progress
+            self._pending_progress = None
+        if prog is not None:
+            self.status_bar.update_progress_now(prog[0], prog[1])
+
+        self._schedule_queue_poll()
+
+    def _build_ui(self, app_ver: str) -> None:
+        # 1. Pinned bottom status bar
+        self.status_bar = JobStatusBar(
+            self,
+            add_tooltip=self.add_tooltip,
+            app_version=app_ver,
+            on_check_update=self._on_version_clicked,
+        )
         self.status_bar.pack(side="bottom", fill="x")
 
-        # 2. Compact 2-row header
+        # 2. Pinned action bar directly above status bar (never scrolls out of view)
+        action_wrap = ctk.CTkFrame(self, fg_color=APP_BG)
+        action_wrap.pack(side="bottom", fill="x", padx=20, pady=(4, 8))
+        self.action_bar = JobActionBar(
+            action_wrap,
+            on_run=self._start_active_tool,
+            on_cancel=self._cancel_active_job,
+            on_open_folder=self._open_output_folder,
+            add_tooltip=self.add_tooltip,
+        )
+        self.action_bar.pack(fill="x")
+
+        self.footer = JobFooter(
+            self.action_bar,
+            self.status_bar,
+            progress_sink=self._enqueue_progress,
+            log_sink=self._emit_log,
+        )
+
+        # 3. Header
         hdr = ctk.CTkFrame(self, fg_color="transparent")
         hdr.pack(side="top", fill="x", padx=20, pady=(14, 8))
 
         left = ctk.CTkFrame(hdr, fg_color="transparent")
         left.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(left, text="Media Utilities", font=FONT_TITLE, text_color=TEXT_PRIMARY, anchor="w").pack(fill="x")
+        ctk.CTkLabel(left, text="Media Utilities", font=FONT_TITLE, text_color=TEXT_PRIMARY, anchor="w").pack(
+            fill="x"
+        )
         self.subtitle_label = ctk.CTkLabel(
             left, text="", font=FONT_SUBTITLE, text_color=TEXT_MUTED, anchor="w"
         )
@@ -258,86 +377,75 @@ class MediaUtilitiesGUI(_BaseCTk):
             get_settings=self.collect_settings,
             apply_settings=self.apply_settings,
             flush_config=self.flush_config,
-            log=self.footer_log_proxy,
+            log=self._emit_log,
             add_tooltip=self.add_tooltip,
         )
         self.profile_bar.pack(side="top", fill="x", padx=20, pady=(0, 8))
 
-        ctk.CTkFrame(self, height=1, fg_color=BORDER_SUBTLE).pack(side="top", fill="x", padx=20, pady=(0, 8))
+        ctk.CTkFrame(self, height=1, fg_color=BORDER_SUBTLE).pack(side="top", fill="x", padx=20, pady=(0, 6))
 
-        # 3. Auto-hiding scrollable workspace (scrollbar only appears when content overflows)
+        # 4. Drop-highlightable scrollable workspace
+        self.workspace_border = ctk.CTkFrame(
+            self, fg_color="transparent", border_width=2, border_color=APP_BG, corner_radius=10
+        )
+        self.workspace_border.pack(side="top", fill="both", expand=True, padx=12, pady=(0, 4))
+
         self.stage = ctk.CTkScrollableFrame(
-            self,
+            self.workspace_border,
             fg_color="transparent",
             corner_radius=0,
             scrollbar_button_color="#262e3a",
             scrollbar_button_hover_color="#374254",
         )
-        self.stage.pack(side="top", fill="both", expand=True, padx=14, pady=(0, 4))
+        self.stage.pack(fill="both", expand=True, padx=4, pady=4)
 
         self.panel_slot = ctk.CTkFrame(self.stage, fg_color="transparent")
         self.panel_slot.pack(fill="x", expand=False)
 
-        self.action_bar = JobActionBar(
-            self.stage,
-            on_run=self._start_active_tool,
-            on_cancel=self._cancel_active_job,
-            on_open_folder=self._open_output_folder,
-            add_tooltip=self.add_tooltip,
-        )
-        self.action_bar.pack(fill="x", expand=False, pady=(10, 8))
-
-        self.footer = JobFooter(self.action_bar, self.status_bar)
-
         self.compress_panel = CompressVideoPanel(
             self.panel_slot,
-            DEFAULT_COMPRESS_DIR,
+            APP_PATHS.default_compress_dir,
             self._on_setting_changed,
             self._save_if_dirty,
-            self.footer.append_log,
+            self._emit_log,
             self.add_tooltip,
         )
         self.bg_panel = RemoveBgPanel(
             self.panel_slot,
-            DEFAULT_BG_DIR,
+            APP_PATHS.default_bg_dir,
             self._on_setting_changed,
             self._save_if_dirty,
-            self.footer.append_log,
+            self._emit_log,
             self.add_tooltip,
         )
         self.pdf_panel = PdfToolsPanel(
             self.panel_slot,
-            DEFAULT_PDF_DIR,
+            APP_PATHS.default_pdf_dir,
             self._on_setting_changed,
             self._save_if_dirty,
-            self.footer.append_log,
+            self._emit_log,
             self.add_tooltip,
         )
 
         self._panels = {
-            "Compress Video": self.compress_panel,
-            "Remove BG": self.bg_panel,
-            "PDF Tools": self.pdf_panel,
+            ToolMode.COMPRESS_VIDEO.value: self.compress_panel,
+            ToolMode.REMOVE_BG.value: self.bg_panel,
+            ToolMode.PDF_TOOLS.value: self.pdf_panel,
         }
 
-        # Auto-hide scrollbar when all content fits cleanly in the viewport
         self.stage.bind("<Configure>", self._schedule_scrollbar_sync, add="+")
-        try:
+        with contextlib.suppress(Exception):
             self.stage._parent_canvas.bind("<Configure>", self._schedule_scrollbar_sync, add="+")
-        except Exception:
-            pass
 
         self.profile_bar.update_state()
 
-    def _schedule_scrollbar_sync(self, _event=None):
+    def _schedule_scrollbar_sync(self, _event=None) -> None:
         if self._scroll_sync_timer:
-            try:
+            with contextlib.suppress(tk.TclError, ValueError):
                 self.after_cancel(self._scroll_sync_timer)
-            except Exception:
-                pass
         self._scroll_sync_timer = self.after(30, self._sync_scrollbar)
 
-    def _sync_scrollbar(self):
+    def _sync_scrollbar(self) -> None:
         self._scroll_sync_timer = None
         try:
             canvas = self.stage._parent_canvas
@@ -354,11 +462,7 @@ class MediaUtilitiesGUI(_BaseCTk):
         except Exception:
             pass
 
-    def footer_log_proxy(self, text: str, level: str = "INFO"):
-        if hasattr(self, "footer"):
-            self.footer.append_log(text, level)
-
-    def _bind_shortcuts_and_dnd(self):
+    def _bind_shortcuts_and_dnd(self) -> None:
         self.bind_all("<Control-Return>", self._on_hotkey_run)
         self.bind_all("<Escape>", self._on_hotkey_cancel)
         self.bind_all("<Control-v>", self._on_hotkey_paste)
@@ -370,70 +474,120 @@ class MediaUtilitiesGUI(_BaseCTk):
             try:
                 self.drop_target_register(DND_FILES)
                 self.dnd_bind("<<Drop>>", self._on_drop_files)
+                self.dnd_bind("<<DropEnter>>", lambda _e: self._set_drop_highlight(True))
+                self.dnd_bind("<<DropLeave>>", lambda _e: self._set_drop_highlight(False))
             except Exception as exc:
-                self.footer.append_log(f"Drag-and-drop init skipped: {exc}", "WARN")
+                self._emit_log(f"Drag-and-drop init skipped: {exc}", "WARN")
 
-    def _on_hotkey_run(self, _event=None):
-        if not self._running:
+    def _set_drop_highlight(self, active: bool) -> None:
+        if self._closing or not self.winfo_exists():
+            return
+        color = DROP_HIGHLIGHT if (active and not self.job_runner.is_running) else APP_BG
+        self.workspace_border.configure(border_color=color)
+
+    def _on_hotkey_run(self, _event=None) -> str:
+        if not self.job_runner.is_running:
             self._start_active_tool()
         return "break"
 
-    def _on_hotkey_cancel(self, _event=None):
-        if self._running:
+    def _on_hotkey_cancel(self, event=None) -> str | None:
+        if event is not None and event.widget is not None:
+            try:
+                if event.widget.winfo_toplevel() is not self:
+                    return None
+            except tk.TclError:
+                return None
+        if self.job_runner.is_running:
             self._cancel_active_job()
             return "break"
         return None
 
-    def _on_hotkey_paste(self, _event=None):
+    def _on_hotkey_paste(self, _event=None) -> str | None:
+        if self.job_runner.is_running:
+            return "break"
+
+        focused = self.focus_get()
+        if isinstance(focused, (tk.Entry, tk.Text)):
+            try:
+                clip_txt = self.clipboard_get()
+                if clip_txt and not os.path.isfile(clean_path(clip_txt)):
+                    return None
+            except tk.TclError:
+                pass
+
         files, note = grab_clipboard_files()
         if not files:
             return None
         self._ingest_paths(files, source_label=note or "Clipboard")
         return "break"
 
-    def _on_drop_files(self, event):
-        paths = parse_drop_paths(self, getattr(event, "data", ""))
-        if not paths:
+    def _on_drop_files(self, event) -> None:
+        self._set_drop_highlight(False)
+        if self.job_runner.is_running:
+            self._emit_log("Cannot drop files while a job is running.", "WARN")
             return
-        self._ingest_paths(paths, source_label="Dropped")
+        paths = parse_drop_paths(self, getattr(event, "data", ""))
+        if paths:
+            self._ingest_paths(paths, source_label="Dropped")
 
-    def _ingest_paths(self, paths: list[str], source_label: str = "Loaded"):
+    def _ingest_paths(self, paths: list[str], source_label: str = "Loaded") -> None:
         videos, images, pdfs, docxs = classify_paths(paths)
         active = self.tool_var.get()
 
+        present_groups = [
+            (name, len(lst))
+            for name, lst in (("Word", docxs), ("video", videos), ("PDF", pdfs), ("image", images))
+            if lst
+        ]
+
         if docxs:
-            if active != "PDF Tools":
-                self._on_tool_changed("PDF Tools")
+            if len(present_groups) > 1:
+                self._emit_log(
+                    f"{source_label}: mixed file types dropped — loading {len(docxs)} Word file(s) and skipping other types.",
+                    "WARN",
+                )
+            if active != ToolMode.PDF_TOOLS.value:
+                self._on_tool_changed(ToolMode.PDF_TOOLS.value)
             self.pdf_panel.load_files(docxs, log_selection=False)
-            self.footer.append_log(f"{source_label}: {len(docxs)} Word file(s) -> DOCX to PDF.", "INFO")
+            self._emit_log(f"{source_label}: {len(docxs)} Word file(s) -> DOCX to PDF.", "INFO")
             return
 
         if videos:
-            if active != "Compress Video":
-                self._on_tool_changed("Compress Video")
+            if len(present_groups) > 1:
+                self._emit_log(
+                    f"{source_label}: mixed file types dropped — loading {len(videos)} video(s) and skipping other types.",
+                    "WARN",
+                )
+            if active != ToolMode.COMPRESS_VIDEO.value:
+                self._on_tool_changed(ToolMode.COMPRESS_VIDEO.value)
             self.compress_panel.load_files(videos, log_selection=False)
-            self.footer.append_log(f"{source_label}: {len(videos)} video(s) -> Compress Video.", "INFO")
+            self._emit_log(f"{source_label}: {len(videos)} video(s) -> Compress Video.", "INFO")
             return
 
         if pdfs:
-            if active != "PDF Tools":
-                self._on_tool_changed("PDF Tools")
+            if len(present_groups) > 1:
+                self._emit_log(
+                    f"{source_label}: mixed file types dropped — loading {len(pdfs)} PDF(s) and skipping images.",
+                    "WARN",
+                )
+            if active != ToolMode.PDF_TOOLS.value:
+                self._on_tool_changed(ToolMode.PDF_TOOLS.value)
             self.pdf_panel.load_files(pdfs, log_selection=False)
-            self.footer.append_log(f"{source_label}: {len(pdfs)} PDF(s) -> PDF Tools.", "INFO")
+            self._emit_log(f"{source_label}: {len(pdfs)} PDF(s) -> PDF Tools.", "INFO")
             return
 
         if images:
-            if active == "PDF Tools" and self.pdf_panel.mode_var.get() == "Images to PDF":
+            if active == ToolMode.PDF_TOOLS.value and self.pdf_panel.mode_var.get() == "Images to PDF":
                 self.pdf_panel.load_files(images, log_selection=False)
-                self.footer.append_log(f"{source_label}: {len(images)} image(s) -> Images to PDF.", "INFO")
+                self._emit_log(f"{source_label}: {len(images)} image(s) -> Images to PDF.", "INFO")
             else:
-                if active != "Remove BG":
-                    self._on_tool_changed("Remove BG")
+                if active != ToolMode.REMOVE_BG.value:
+                    self._on_tool_changed(ToolMode.REMOVE_BG.value)
                 self.bg_panel.load_files(images, log_selection=False)
-                self.footer.append_log(f"{source_label}: {len(images)} image(s) -> Remove BG.", "INFO")
+                self._emit_log(f"{source_label}: {len(images)} image(s) -> Remove BG.", "INFO")
             return
 
-        self.footer.append_log(f"{source_label}: no supported video, image, or PDF files found.", "WARN")
+        self._emit_log(f"{source_label}: no supported video, image, or PDF files found.", "WARN")
 
     def collect_settings(self) -> dict:
         data = {"tool": self.tool_var.get()}
@@ -443,7 +597,7 @@ class MediaUtilitiesGUI(_BaseCTk):
                 data.update(panel.collect_dict())
         return data
 
-    def apply_settings(self, cfg: dict):
+    def apply_settings(self, cfg: dict) -> None:
         self._loading = True
         try:
             norm = normalize_settings(cfg)
@@ -457,7 +611,7 @@ class MediaUtilitiesGUI(_BaseCTk):
         self._switch_tool_ui(self.tool_var.get())
         self.profile_bar.set_silent_value(self._config_data["active_profile"])
 
-    def _switch_tool_ui(self, tool: str):
+    def _switch_tool_ui(self, tool: str) -> None:
         self.mode_tabs.set(tool)
 
         for panel in self._panels.values():
@@ -467,11 +621,11 @@ class MediaUtilitiesGUI(_BaseCTk):
         active_panel.pack(fill="x", expand=False)
         self._schedule_scrollbar_sync()
 
-        if tool == "Compress Video":
+        if tool == ToolMode.COMPRESS_VIDEO.value:
             self.subtitle_label.configure(text="Target-size video encoder  •  Drop files or Ctrl+V")
             self.footer.run_btn.configure(text="Compress")
             self.badges.pack(side="top", anchor="e", pady=(5, 0))
-        elif tool == "Remove BG":
+        elif tool == ToolMode.REMOVE_BG.value:
             self.subtitle_label.configure(text="Offline background removal  •  Drop image or Ctrl+V")
             self.footer.run_btn.configure(text="Remove BG")
             self.badges.pack_forget()
@@ -480,7 +634,10 @@ class MediaUtilitiesGUI(_BaseCTk):
             self.footer.run_btn.configure(text="Run PDF Tool")
             self.badges.pack_forget()
 
-    def _on_tool_changed(self, tool: str):
+    def _on_tool_changed(self, tool: str) -> None:
+        if self.job_runner.is_running:
+            self.mode_tabs.set(self.tool_var.get())
+            return
         self._switch_tool_ui(tool)
         self._on_setting_changed()
 
@@ -494,28 +651,24 @@ class MediaUtilitiesGUI(_BaseCTk):
         self._last_saved_settings = current
         self.flush_config(quiet=quiet)
 
-    def _on_setting_changed(self):
+    def _on_setting_changed(self) -> None:
         if self._loading:
             return
         self.profile_bar.update_state()
         current = normalize_settings(self.collect_settings())
         if current == self._last_saved_settings:
             if self._save_timer:
-                try:
+                with contextlib.suppress(tk.TclError, ValueError):
                     self.after_cancel(self._save_timer)
-                except Exception:
-                    pass
                 self._save_timer = None
             return
 
         if self._save_timer:
-            try:
+            with contextlib.suppress(tk.TclError, ValueError):
                 self.after_cancel(self._save_timer)
-            except Exception:
-                pass
             self._save_timer = None
 
-        def _write():
+        def _write() -> None:
             self._save_timer = None
             self._save_if_dirty(quiet=False)
 
@@ -532,41 +685,22 @@ class MediaUtilitiesGUI(_BaseCTk):
             self._last_saved_settings = normalize_settings(self._config_data.get("last_settings"))
             if not quiet:
                 self.profile_bar.autosave_label.configure(
-                    text=f"Saved {datetime.now().strftime('%H:%M:%S')}", text_color="#56d364"
+                    text=f"Saved {datetime.now().strftime('%H:%M:%S')}", text_color=DONE_TEXT
                 )
         except Exception as exc:
+            logger.warning("Config save failed: %s", exc)
             if not quiet:
-                self.footer.append_log(f"Save failed: {exc}", "WARN")
+                self._emit_log(f"Save failed: {exc}", "WARN")
 
-    def _test_encoder(self, codec: str) -> bool:
-        if not self.ffmpeg_bin:
-            return False
-        res = subprocess.run(
-            [
-                self.ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=256x256:d=0.1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                codec,
-                "-f",
-                "null",
-                "-",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=_NO_WINDOW,
-        )
-        return res.returncode == 0
+    def _set_job_lock_state(self, running: bool) -> None:
+        self.footer.set_running(running)
+        self.mode_tabs.configure(state="disabled" if running else "normal")
+        self.profile_bar.set_enabled(not running)
+        for panel in self._panels.values():
+            panel.set_controls_enabled(not running)
 
-    def _detect_capabilities(self):
-        def _probe():
+    def _detect_capabilities(self) -> None:
+        def _probe() -> None:
             try:
                 self.ffmpeg_bin = find_binary("ffmpeg")
                 ffprobe = find_binary("ffprobe")
@@ -575,376 +709,358 @@ class MediaUtilitiesGUI(_BaseCTk):
                     try:
                         self.after(0, lambda: self.footer.set_running(True))
                         self.ffmpeg_bin, ffprobe = download_windows_ffmpeg(
-                            dest_dir=FFMPEG_DIR,
-                            progress_cb=self.footer.update_progress,
-                            log_cb=self.footer.append_log,
+                            dest_dir=APP_PATHS.ffmpeg_dir,
+                            progress_cb=self._enqueue_progress,
+                            log_cb=self._emit_log,
                         )
                     except Exception as dl_exc:
-                        self.footer.append_log(f"FFmpeg auto-download failed: {dl_exc}", "ERR")
-                        self.footer.update_progress("FFmpeg missing", 0.0)
+                        logger.exception("FFmpeg auto-download failed: %s", dl_exc)
+                        self._emit_log(f"FFmpeg auto-download failed: {dl_exc}", "ERR")
+                        self._enqueue_progress("FFmpeg missing", 0.0)
                         self.after(0, lambda: self.footer.set_theme_variant("error"))
                         self.after(
-                            0, lambda: self.compress_panel.set_capabilities(None, False, {}, self.badges)
+                            0,
+                            lambda: self.compress_panel.set_capabilities(
+                                None, False, {}, self.badges.update_state
+                            ),
                         )
+                        self.after(0, self.badges.set_unavailable)
                         return
                     finally:
                         self.after(0, lambda: self.footer.set_running(False))
                 else:
-                    self.footer.append_log(f"FFmpeg not found: {first_exc}", "ERR")
+                    self._emit_log(f"FFmpeg not found: {first_exc}", "ERR")
                     self.after(
-                        0, lambda: self.compress_panel.set_capabilities(None, False, {}, self.badges)
+                        0,
+                        lambda: self.compress_panel.set_capabilities(
+                            None, False, {}, self.badges.update_state
+                        ),
                     )
+                    self.after(0, self.badges.set_unavailable)
                     return
 
             self.ffprobe_bin = ffprobe
-            self.has_libx265 = self._test_encoder("libx265")
+            self.has_libx265 = test_encoder(self.ffmpeg_bin, "libx265")
             for use_hevc in (False, True):
-                prefix = "hevc" if use_hevc else "h264"
-                found = None
-                for vendor in ("nvenc", "amf", "qsv"):
-                    codec = f"{prefix}_{vendor}"
-                    if self._test_encoder(codec):
-                        found = (vendor, codec)
-                        break
-                self.gpu_encoders[use_hevc] = found
+                self.gpu_encoders[use_hevc] = detect_gpu_encoder(self.ffmpeg_bin, use_hevc)
 
-            self.footer.append_log(
+            self._emit_log(
                 f"Encoders: GPU H.264={self.gpu_encoders[False]}, HEVC={self.gpu_encoders[True]}",
                 "INFO",
             )
-            self.footer.update_progress("Ready", 0.0)
+            self._enqueue_progress("Ready", 0.0)
             self.after(
                 0,
                 lambda: self.compress_panel.set_capabilities(
-                    ffprobe, self.has_libx265, self.gpu_encoders, self.badges
+                    ffprobe, self.has_libx265, self.gpu_encoders, self.badges.update_state
                 ),
             )
 
         threading.Thread(target=_probe, daemon=True).start()
 
-    def _open_output_folder(self):
+    def _open_output_folder(self) -> None:
         tool = self.tool_var.get()
-        if tool == "Remove BG":
-            out_val, fb = self.bg_panel.output_var.get().strip(), self.bg_panel.last_dir
-        elif tool == "PDF Tools":
-            out_val, fb = self.pdf_panel.output_var.get().strip(), self.pdf_panel.last_dir
-        else:
-            out_val, fb = self.compress_panel.output_var.get().strip(), self.compress_panel.last_dir
+        panel = self._panels.get(tool, self.compress_panel)
+        out_val, fb = panel.get_output_target()
+        last_path = self._last_output_paths.get(tool)
+        target = last_path if (last_path and os.path.isfile(last_path)) else out_val
+        ok, msg = reveal_in_file_manager(target, fb)
+        if not ok:
+            self._emit_log(msg, "WARN")
 
-        target = self._last_output_path if (self._last_output_path and os.path.isfile(self._last_output_path)) else out_val
-        reveal_in_file_manager(target, fb)
-
-    def _cancel_active_job(self):
-        if self._cancel_event.is_set():
+    def _cancel_active_job(self) -> None:
+        if not self.job_runner.is_running:
             return
-        self._cancel_event.set()
-        self.footer.append_log("Cancelling active job...", "WARN")
-        with self._active_procs_lock:
-            procs = list(self._active_procs)
-        for proc in procs:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+        self.footer.set_cancelling()
+        self._emit_log("Cancelling active job...", "WARN")
+        self.job_runner.cancel()
 
-        def _force_kill_if_stuck():
-            with self._active_procs_lock:
-                still_alive = [p for p in self._active_procs if p.poll() is None]
-            for p in still_alive:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-
-        self.after(1500, _force_kill_if_stuck)
-
-    def _run_in_thread(self, fn, temp_output_path: str | None = None):
-        self._cancel_event.clear()
-        self._running = True
-        self._last_output_path = None
-        self.footer.set_running(True)
+    def _start_job(self, tool_name: str, work_fn) -> None:
+        self._last_output_paths[tool_name] = None
+        self._set_job_lock_state(True)
         self.footer.set_theme_variant("default")
-        self.footer.update_progress("Starting...", 0.0)
+        self._enqueue_progress("Starting...", 0.0)
 
-        orig_popen = subprocess.Popen
-        cancel_event = self._cancel_event
-        active_procs = self._active_procs
-        active_procs_lock = self._active_procs_lock
+        def _on_done(result) -> None:
+            if isinstance(result, str) and os.path.isfile(result):
+                self._last_output_paths[tool_name] = result
+            elif isinstance(result, list) and result and isinstance(result[0], str) and os.path.isfile(result[0]):
+                self._last_output_paths[tool_name] = result[0]
+            self._enqueue_progress("Completed", 1.0)
+            self._emit_log("Done.", "OK")
+            if not self._closing:
+                self.after(0, lambda: self.footer.set_theme_variant("done"))
 
-        class _TrackedPopen(orig_popen):
-            def __init__(self, *args, **kwargs):
-                if os.name == "nt" and "creationflags" not in kwargs:
-                    kwargs["creationflags"] = _NO_WINDOW
-                super().__init__(*args, **kwargs)
-                with active_procs_lock:
-                    active_procs.add(self)
-                if cancel_event.is_set() and self.poll() is None:
-                    try:
-                        self.terminate()
-                    except Exception:
-                        pass
+        def _on_cancelled() -> None:
+            self._enqueue_progress("Cancelled", 0.0)
+            self._emit_log("Job cancelled.", "WARN")
+            if not self._closing:
+                self.after(0, lambda: self.footer.set_theme_variant("error"))
 
-            def wait(self, timeout=None):
-                try:
-                    return super().wait(timeout=timeout)
-                finally:
-                    with active_procs_lock:
-                        active_procs.discard(self)
+        def _on_error(exc: Exception) -> None:
+            self._enqueue_progress("Failed", 0.0)
+            self._emit_log(str(exc), "ERR")
+            if not self._closing:
+                self.after(0, lambda: self.footer.set_theme_variant("error"))
+                self.after(0, lambda msg=str(exc): show_error(self, "Error", msg))
 
-        def _worker():
-            out_s = _LogStream(self.footer.append_log)
-            err_s = _LogStream(lambda m, _l: self.footer.append_log(m, "WARN"))
-            old_stdout, old_stderr = sys.stdout, sys.stderr
-            sys.stdout, sys.stderr = out_s, err_s
-            subprocess.Popen = _TrackedPopen  # type: ignore[misc]
-            try:
-                result = fn()
-                if isinstance(result, str) and os.path.isfile(result):
-                    self._last_output_path = result
-                elif isinstance(result, list) and result and isinstance(result[0], str) and os.path.isfile(result[0]):
-                    self._last_output_path = result[0]
-                out_s.flush()
-                err_s.flush()
-                if cancel_event.is_set():
-                    if temp_output_path and os.path.exists(temp_output_path):
-                        try:
-                            os.remove(temp_output_path)
-                        except OSError:
-                            pass
-                    self.footer.update_progress("Cancelled", 0.0)
-                    self.after(0, lambda: self.footer.set_theme_variant("error"))
-                    self.footer.append_log("Job cancelled.", "WARN")
-                else:
-                    self.footer.update_progress("Completed", 1.0)
-                    self.after(0, lambda: self.footer.set_theme_variant("done"))
-                    self.footer.append_log("Done.", "OK")
-            except Exception as exc:
-                out_s.flush()
-                err_s.flush()
-                if temp_output_path and os.path.exists(temp_output_path):
-                    try:
-                        os.remove(temp_output_path)
-                    except OSError:
-                        pass
-                if cancel_event.is_set():
-                    self.footer.update_progress("Cancelled", 0.0)
-                    self.after(0, lambda: self.footer.set_theme_variant("error"))
-                    self.footer.append_log("Job cancelled.", "WARN")
-                else:
-                    self.footer.update_progress("Failed", 0.0)
-                    self.after(0, lambda: self.footer.set_theme_variant("error"))
-                    self.footer.append_log(str(exc), "ERR")
-                    self.after(0, lambda e=exc: messagebox.showerror("Error", str(e)))
-            finally:
-                subprocess.Popen = orig_popen  # type: ignore[misc]
-                sys.stdout, sys.stderr = old_stdout, old_stderr
-                with active_procs_lock:
-                    active_procs.clear()
-                self._running = False
-                self.after(0, lambda: self.footer.set_running(False))
+        def _on_finally() -> None:
+            if not self._closing:
+                self.after(0, lambda: self._set_job_lock_state(False))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        if not self.job_runner.start(
+            work_fn,
+            on_done=_on_done,
+            on_cancelled=_on_cancelled,
+            on_error=_on_error,
+            on_finally=_on_finally,
+        ):
+            self._set_job_lock_state(False)
 
-    def _start_active_tool(self):
+    def _start_active_tool(self) -> None:
+        if self.job_runner.is_running:
+            return
         self._save_if_dirty(quiet=True)
         tool = self.tool_var.get()
 
-        if tool == "Compress Video":
-            params = self.compress_panel.get_job_params()
-            if not params:
+        if tool == ToolMode.COMPRESS_VIDEO.value:
+            spec = self.compress_panel.get_job_spec()
+            if spec is None:
                 return
-            inputs, mb, out_p, max_h, threads = params
-            out_fmt = self.compress_panel.selected_output_format()
-            preset = self.compress_panel.preset_var.get()
-            max_fps = self.compress_panel.selected_max_fps()
-            audio_kbps, mute_audio = self.compress_panel.selected_audio_option()
-            use_gpu = self.compress_panel.gpu_var.get()
-            use_hevc = self.compress_panel.hevc_var.get()
-            utilization = self.compress_panel.utilization_var.get()
-            auto_scale = self.compress_panel.auto_scale_var.get()
-            force = self.compress_panel.force_var.get()
-            out_dir = self.compress_panel.last_dir
-
-            self.footer.append_log(
-                f"Compress ({len(inputs)} file(s)) | {out_fmt.upper()} | Target: {mb} MB | Preset: {preset}", "INFO"
+            self._emit_log(
+                f"Compress ({len(spec.inputs)} file(s)) | {spec.output_format.upper()} | "
+                f"Target: {spec.target_mb:g} MB | Preset: {spec.preset}",
+                "INFO",
             )
+            self._start_job(tool, lambda ce, pr, s=spec: self._run_compress_job(s, ce, pr))
 
-            def _run_compress():
-                last_saved = None
-                total = len(inputs)
-                for idx, in_p in enumerate(inputs):
-                    if self._cancel_event.is_set():
-                        break
-                    prefix = f"[{idx + 1}/{total}] " if total > 1 else ""
-
-                    def _cb(lbl, frac, i=idx, pfx=prefix):
-                        overall = (i + min(max(frac, 0.0), 1.0)) / total
-                        self.footer.update_progress(f"{pfx}{lbl}", overall)
-
-                    res = compress_to_target_size(
-                        input_path=in_p,
-                        target_mb=mb,
-                        output_path=out_p if total == 1 else None,
-                        output_dir=out_dir,
-                        output_format=out_fmt,
-                        preset=preset,
-                        audio_kbps=audio_kbps,
-                        mute_audio=mute_audio,
-                        use_gpu=use_gpu,
-                        use_hevc=use_hevc,
-                        max_height=max_h,
-                        max_fps=max_fps,
-                        auto_scale=auto_scale,
-                        threads=threads,
-                        utilization=utilization,
-                        force=force,
-                        progress_callback=_cb,
-                    )
-                    if isinstance(res, str) and os.path.isfile(res):
-                        last_saved = res
-                    elif out_p and os.path.isfile(out_p):
-                        last_saved = out_p
-                return last_saved
-
-            self._run_in_thread(_run_compress)
-
-        elif tool == "Remove BG":
-            params = self.bg_panel.get_job_params()
-            if not params:
+        elif tool == ToolMode.REMOVE_BG.value:
+            spec_bg = self.bg_panel.get_job_spec()
+            if spec_bg is None:
                 return
-            inputs, out_p, model, matting, bg_color, force = params
-            out_dir = self.bg_panel.last_dir
-            self.footer.append_log(f"Remove BG ({len(inputs)} file(s)) -> Model: {model}", "INFO")
-
-            def _run_bg():
-                last_saved = None
-                total = len(inputs)
-                for idx, in_p in enumerate(inputs):
-                    if self._cancel_event.is_set():
-                        break
-                    prefix = f"[{idx + 1}/{total}] " if total > 1 else ""
-
-                    def _cb(lbl, frac, i=idx, pfx=prefix):
-                        overall = (i + min(max(frac, 0.0), 1.0)) / total
-                        self.footer.update_progress(f"{pfx}{lbl}", overall)
-
-                    saved = remove_image_background(
-                        input_path=in_p,
-                        output_path=out_p if total == 1 else None,
-                        output_dir=out_dir,
-                        model=model,
-                        alpha_matting=matting,
-                        bg_color=bg_color,
-                        force=force,
-                        progress_callback=_cb,
-                    )
-                    last_saved = saved
-                    note = f"Saved ({idx + 1}/{total}):" if total > 1 else "Saved result:"
-                    self.after(0, lambda p=saved, n=note: self.bg_panel.set_preview(p, n))
-                return last_saved
-
-            self._run_in_thread(_run_bg)
+            self._emit_log(f"Remove BG ({len(spec_bg.inputs)} file(s)) -> Model: {spec_bg.model}", "INFO")
+            self._start_job(tool, lambda ce, _pr, s=spec_bg: self._run_bg_job(s, ce))
 
         else:
-            params = self.pdf_panel.get_job_params()
-            if not params:
+            spec_pdf = self.pdf_panel.get_job_spec()
+            if spec_pdf is None:
                 return
-            mode, files, out_p, ranges, force, extract_fmt, dpi = params
-            out_dir = self.pdf_panel.last_dir
-            self.footer.append_log(f"PDF Tools -> {mode} ({len(files)} file(s))", "INFO")
-            if mode == "Merge PDFs":
-                self._run_in_thread(
-                    lambda: merge_pdfs(files, out_p, out_dir, force, self.footer.update_progress)
-                )
-            elif mode == "Split / Extract Pages":
-                if extract_fmt in ("PNG", "JPG"):
-                    self._run_in_thread(
-                        lambda: pdf_to_images(
-                            files[0], ranges, out_p, out_dir, extract_fmt, dpi, force, self.footer.update_progress
-                        )
-                    )
-                elif extract_fmt == "Split PDFs":
-                    self._run_in_thread(
-                        lambda: split_pdf_to_individual_pdfs(
-                            files[0], ranges, out_p, out_dir, force, self.footer.update_progress
-                        )
-                    )
-                else:
-                    self._run_in_thread(
-                        lambda: split_extract_pdf(
-                            files[0], ranges, out_p, out_dir, force, self.footer.update_progress
-                        )
-                    )
-            elif mode == "PDF to DOCX":
-                self._run_in_thread(
-                    lambda: pdf_to_docx(files[0], out_p, out_dir, force, self.footer.update_progress)
-                )
-            elif mode == "DOCX to PDF":
-                self._run_in_thread(
-                    lambda: docx_to_pdf(files[0], out_p, out_dir, force, self.footer.update_progress)
-                )
-            else:
-                self._run_in_thread(
-                    lambda: images_to_pdf(files, out_p, out_dir, force, self.footer.update_progress)
-                )
+            self._emit_log(f"PDF Tools -> {spec_pdf.mode} ({len(spec_pdf.files)} file(s))", "INFO")
+            self._start_job(tool, lambda ce, pr, s=spec_pdf: self._run_pdf_job(s, ce, pr))
 
-    def _on_version_clicked(self):
-        if self._latest_release is not None and is_newer_version(self._latest_release.version, APP_VERSION):
+    def _run_compress_job(self, spec: CompressJobSpec, cancel_event: threading.Event, process_registry) -> str | None:
+        last_saved: str | None = None
+        total = len(spec.inputs)
+        sizes = [max(1, os.path.getsize(p)) for p in spec.inputs]
+        total_bytes = sum(sizes)
+        done_bytes = 0
+
+        for idx, (in_p, fsize) in enumerate(zip(spec.inputs, sizes, strict=False)):
+            if cancel_event.is_set():
+                raise JobCancelledError("Compression cancelled.")
+            prefix = f"[{idx + 1}/{total}] " if total > 1 else ""
+
+            def _cb(lbl: str, frac: float, base_b: int = done_bytes, cur_b: int = fsize, pfx: str = prefix) -> None:
+                overall = (base_b + cur_b * min(max(frac, 0.0), 1.0)) / total_bytes
+                self._enqueue_progress(f"{pfx}{lbl}", overall)
+
+            res = compress_to_target_size(
+                input_path=in_p,
+                target_mb=spec.target_mb,
+                output_path=spec.output_path if total == 1 else None,
+                output_dir=spec.output_dir,
+                output_format=spec.output_format,
+                preset=spec.preset,
+                audio_kbps=spec.audio_kbps,
+                mute_audio=spec.mute_audio,
+                use_gpu=spec.use_gpu,
+                use_hevc=spec.use_hevc,
+                max_height=spec.max_height,
+                max_fps=spec.max_fps,
+                auto_scale=spec.auto_scale,
+                threads=spec.threads,
+                utilization=spec.utilization,
+                force=spec.force,
+                progress_callback=_cb,
+                cancel_event=cancel_event,
+                process_registry=process_registry,
+                cached_gpu_info=spec.cached_gpu_info,
+            )
+            done_bytes += fsize
+            if isinstance(res, str) and os.path.isfile(res):
+                last_saved = res
+            elif spec.output_path and os.path.isfile(spec.output_path):
+                last_saved = spec.output_path
+        return last_saved
+
+    def _run_bg_job(self, spec: BgJobSpec, cancel_event: threading.Event) -> str | None:
+        last_saved: str | None = None
+        total = len(spec.inputs)
+        for idx, in_p in enumerate(spec.inputs):
+            if cancel_event.is_set():
+                raise JobCancelledError("Background removal cancelled.")
+            prefix = f"[{idx + 1}/{total}] " if total > 1 else ""
+
+            def _cb(lbl: str, frac: float, i: int = idx, pfx: str = prefix) -> None:
+                overall = (i + min(max(frac, 0.0), 1.0)) / total
+                self._enqueue_progress(f"{pfx}{lbl}", overall)
+
+            saved = remove_image_background(
+                input_path=in_p,
+                output_path=spec.output_path if total == 1 else None,
+                output_dir=spec.output_dir,
+                model=spec.model,
+                alpha_matting=spec.alpha_matting,
+                bg_color=spec.bg_color,
+                force=spec.force,
+                progress_callback=_cb,
+                cancel_event=cancel_event,
+            )
+            last_saved = saved
+            note = f"Saved ({idx + 1}/{total}):" if total > 1 else "Saved result:"
+            if not self._closing:
+                self.after(0, lambda p=saved, n=note: self.bg_panel.set_preview(p, n))
+        return last_saved
+
+    def _run_pdf_job(self, spec: PdfJobSpec, cancel_event: threading.Event, process_registry) -> str:
+        mode = spec.mode
+        if mode == "Merge PDFs":
+            return merge_pdfs(
+                spec.files, spec.output_path, spec.output_dir, spec.force, self._enqueue_progress, cancel_event
+            )
+        if mode == "Split / Extract Pages":
+            if spec.extract_format in ("PNG", "JPG"):
+                return pdf_to_images(
+                    spec.files[0],
+                    spec.page_ranges,
+                    spec.output_path,
+                    spec.output_dir,
+                    spec.extract_format,
+                    spec.dpi,
+                    spec.force,
+                    self._enqueue_progress,
+                    cancel_event,
+                )
+            if spec.extract_format == "Split PDFs":
+                return split_pdf_to_individual_pdfs(
+                    spec.files[0],
+                    spec.page_ranges,
+                    spec.output_path,
+                    spec.output_dir,
+                    spec.force,
+                    self._enqueue_progress,
+                    cancel_event,
+                )
+            return split_extract_pdf(
+                spec.files[0],
+                spec.page_ranges,
+                spec.output_path,
+                spec.output_dir,
+                spec.force,
+                self._enqueue_progress,
+                cancel_event,
+            )
+        if mode == "PDF to DOCX":
+            return pdf_to_docx(
+                spec.files[0], spec.output_path, spec.output_dir, spec.force, self._enqueue_progress, cancel_event
+            )
+        if mode == "DOCX to PDF":
+            return docx_to_pdf(
+                spec.files[0],
+                spec.output_path,
+                spec.output_dir,
+                spec.force,
+                self._enqueue_progress,
+                cancel_event,
+                process_registry,
+            )
+        return images_to_pdf(
+            spec.files, spec.output_path, spec.output_dir, spec.force, self._enqueue_progress, cancel_event
+        )
+
+    def _on_version_clicked(self) -> None:
+        if self._release_history:
+            UpdateDialog(
+                self,
+                self._release_history[0],
+                on_exit_for_update=self._on_close,
+                releases=self._release_history,
+            )
+            return
+        if self._latest_release is not None:
             UpdateDialog(self, self._latest_release, on_exit_for_update=self._on_close)
             return
         self._check_for_updates(silent=False)
 
-    def _check_for_updates(self, silent: bool = True):
+    def _check_for_updates(self, silent: bool = True) -> None:
         if not silent:
-            self.footer.append_log("Checking GitHub for updates...", "INFO")
+            self._emit_log("Checking GitHub for updates...", "INFO")
 
-        def _worker():
+        def _worker() -> None:
+            app_ver = get_app_version()
             try:
-                rel = fetch_latest_release(timeout=10)
+                history = fetch_release_history(limit=15, timeout=10)
             except Exception as exc:
-                if not silent:
-                    self.footer.append_log(f"Update check failed: {exc}", "WARN")
-                return
+                try:
+                    history = [fetch_latest_release(timeout=10)]
+                except Exception:
+                    if not silent:
+                        self._emit_log(f"Update check failed: {exc}", "WARN")
+                    return
 
-            if is_newer_version(rel.version, APP_VERSION):
-                self._latest_release = rel
-                self.footer.append_log(
-                    f"Update available: {rel.tag_name} (current v{APP_VERSION}). Click '{rel.tag_name}' in status bar.",
+            rel = history[0]
+            self._release_history = history
+            self._latest_release = rel
+
+            if is_newer_version(rel.version, app_ver):
+                self._emit_log(
+                    f"Update available: {rel.tag_name} (current v{app_ver}). Click '{rel.tag_name}' in status bar.",
                     "INFO",
                 )
-                self.after(0, lambda r=rel: self.status_bar.set_update_available(r.tag_name))
-                if not silent:
-                    self.after(0, lambda r=rel: UpdateDialog(self, r, on_exit_for_update=self._on_close))
+                if not self._closing:
+                    self.after(0, lambda r=rel: self.status_bar.set_update_available(r.tag_name))
+                    if not silent:
+                        self.after(
+                            0,
+                            lambda r=rel, h=list(history): UpdateDialog(
+                                self, r, on_exit_for_update=self._on_close, releases=h
+                            ),
+                        )
             elif not silent:
-                self.footer.append_log(f"You are on the latest version (v{APP_VERSION}).", "OK")
-                self.after(
-                    0,
-                    lambda: messagebox.showinfo(
-                        "Up to Date", f"Media Utilities v{APP_VERSION} is already the latest release."
-                    ),
-                )
+                self._emit_log(f"You are on the latest version (v{app_ver}).", "OK")
+                if not self._closing:
+                    self.after(
+                        0,
+                        lambda r=rel, h=list(history): UpdateDialog(
+                            self, r, on_exit_for_update=self._on_close, releases=h
+                        ),
+                    )
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_close(self):
-        self._cancel_active_job()
-        self.compress_panel.cancel_timers()
-        if self._save_timer:
-            try:
-                self.after_cancel(self._save_timer)
-            except Exception:
-                pass
-        if self._scroll_sync_timer:
-            try:
-                self.after_cancel(self._scroll_sync_timer)
-            except Exception:
-                pass
+    def _on_close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+
+        for timer_attr in ("_save_timer", "_scroll_sync_timer", "_queue_poll_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer:
+                with contextlib.suppress(tk.TclError, ValueError):
+                    self.after_cancel(timer)
+                setattr(self, timer_attr, None)
+
+        for panel in self._panels.values():
+            panel.shutdown()
+
+        self.status_bar.close_modal()
+        self.job_runner.shutdown(wait_timeout=2.0)
+        cleanup_clipboard_temp_files(remove_session=True)
         self._save_if_dirty(quiet=True)
         self.destroy()
 
 
 if __name__ == "__main__":
-    cli_files = [arg for arg in sys.argv[1:] if os.path.isfile(arg)]
+    cli_files = [clean_path(arg) for arg in sys.argv[1:] if clean_path(arg) and os.path.isfile(clean_path(arg))]
     app = MediaUtilitiesGUI(initial_files=cli_files or None)
     app.mainloop()
