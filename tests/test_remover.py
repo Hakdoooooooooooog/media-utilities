@@ -8,8 +8,10 @@ from PIL import Image
 
 from builders.bg_remove.remover import (
     _MODEL_SPECS,
+    MAX_MATTING_PIXELS,
     MAX_SESSION_CACHE,
     _cache_put,
+    _predict_cutout_alpha_matting,
     _predict_cutout_fast,
     _save_image_for_ext,
     remove_image_background,
@@ -90,6 +92,69 @@ def test_predict_cutout_fast_applies_sigmoid_when_configured(monkeypatch) -> Non
             alpha = cutout.getchannel("A")
             assert alpha.getpixel((0, 0)) < 10
             assert alpha.getpixel((7, 0)) > 245
+        finally:
+            cutout.close()
+    finally:
+        src.close()
+
+
+def test_alpha_matting_downscales_oversized_image_and_preserves_full_res(monkeypatch) -> None:
+    import types
+
+    seen_sizes: list[tuple[int, int]] = []
+
+    def _fake_remove(img, **_kwargs):
+        seen_sizes.append(img.size)
+        out = Image.new("RGBA", img.size, (10, 20, 30, 180))
+        return out
+
+    fake_rembg = types.SimpleNamespace(
+        new_session=lambda _model: object(),
+        remove=_fake_remove,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "rembg", fake_rembg)
+    monkeypatch.setattr("builders.bg_remove.remover._resolve_model_path", lambda *_a, **_kw: "fake.onnx")
+    monkeypatch.setattr("builders.bg_remove.remover._REMBG_SESSION_CACHE", OrderedDict())
+
+    src = Image.new("RGB", (3000, 3000), (120, 140, 160))
+    try:
+        cutout = _predict_cutout_alpha_matting(src, "birefnet-general-lite")
+        try:
+            assert len(seen_sizes) == 1
+            w, h = seen_sizes[0]
+            assert w * h <= MAX_MATTING_PIXELS
+            assert cutout.size == (3000, 3000)
+            assert cutout.mode == "RGBA"
+        finally:
+            cutout.close()
+    finally:
+        src.close()
+
+
+def test_alpha_matting_memory_error_falls_back_cleanly(monkeypatch) -> None:
+    import types
+
+    def _oom_remove(_img, **_kwargs):
+        raise MemoryError("Unable to allocate 1.52 GiB")
+
+    fake_rembg = types.SimpleNamespace(
+        new_session=lambda _model: object(),
+        remove=_oom_remove,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "rembg", fake_rembg)
+    monkeypatch.setattr("builders.bg_remove.remover._resolve_model_path", lambda *_a, **_kw: "fake.onnx")
+    monkeypatch.setattr("builders.bg_remove.remover._REMBG_SESSION_CACHE", OrderedDict())
+    monkeypatch.setattr(
+        "builders.bg_remove.remover._predict_cutout_fast",
+        lambda src, *_a, **_kw: Image.new("RGBA", src.size, (1, 2, 3, 255)),
+    )
+
+    src = Image.new("RGB", (64, 64), (10, 20, 30))
+    try:
+        cutout = _predict_cutout_alpha_matting(src, "u2netp")
+        try:
+            assert cutout.size == (64, 64)
+            assert cutout.mode == "RGBA"
         finally:
             cutout.close()
     finally:

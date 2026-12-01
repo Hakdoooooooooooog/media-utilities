@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import math
 import os
 import tempfile
 import threading
@@ -25,6 +26,7 @@ MODEL_CACHE_DIR = APP_PATHS.model_cache_dir
 NUMBA_CACHE_DIR = APP_PATHS.numba_cache_dir
 MAX_MODEL_BYTES = 250 * 1024 * 1024
 MAX_SESSION_CACHE = 2
+MAX_MATTING_PIXELS = 2_000_000
 
 _MODEL_SPECS: dict[str, dict[str, Any]] = {
     "u2netp": {
@@ -208,6 +210,17 @@ def _predict_cutout_fast(
     return cutout
 
 
+def _raw_cutout_to_rgba(raw_cutout: Any) -> Image.Image:
+    from PIL import Image
+
+    if isinstance(raw_cutout, Image.Image):
+        return raw_cutout.convert("RGBA")
+    if isinstance(raw_cutout, (bytes, bytearray)):
+        with Image.open(io.BytesIO(raw_cutout)) as img:
+            return img.convert("RGBA")
+    return Image.fromarray(raw_cutout).convert("RGBA")
+
+
 def _predict_cutout_alpha_matting(
     src_img: Image.Image,
     model_name: str,
@@ -244,20 +257,74 @@ def _predict_cutout_alpha_matting(
 
     oriented = ImageOps.exif_transpose(src_img)
     rgba_src = oriented.convert("RGBA")
+    matted_rgba: Image.Image | None = None
     try:
-        raw_cutout = remove(rgba_src, session=session, alpha_matting=True)
+        orig_w, orig_h = rgba_src.size
+        total_pixels = max(1, orig_w * orig_h)
+        budgets = [min(total_pixels, MAX_MATTING_PIXELS), min(total_pixels, MAX_MATTING_PIXELS // 2)]
+        budgets = list(dict.fromkeys(budgets))
+
+        used_scaled = False
+        for budget in budgets:
+            _check_cancelled(cancel_event)
+            work_img: Image.Image = rgba_src
+            erode_size = 10
+            if total_pixels > budget:
+                scale = math.sqrt(budget / total_pixels)
+                target_w = max(1, min(orig_w, int(orig_w * scale)))
+                target_h = max(1, min(orig_h, int(orig_h * scale)))
+                work_img = rgba_src.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                erode_size = max(3, min(10, round(10 * scale)))
+                used_scaled = True
+            else:
+                used_scaled = False
+
+            try:
+                raw_cutout = remove(
+                    work_img,
+                    session=session,
+                    alpha_matting=True,
+                    alpha_matting_erode_size=erode_size,
+                )
+                matted_rgba = _raw_cutout_to_rgba(raw_cutout)
+                if isinstance(raw_cutout, Image.Image) and raw_cutout is not matted_rgba:
+                    raw_cutout.close()
+                break
+            except MemoryError as exc:
+                logger.warning(
+                    "Alpha matting exceeded memory at pixel budget %d (%s); %s",
+                    budget,
+                    exc,
+                    "retrying at lower resolution." if budget != budgets[-1] else "falling back to fast cutout.",
+                )
+            finally:
+                if work_img is not rgba_src:
+                    work_img.close()
+
+        _check_cancelled(cancel_event)
+        if matted_rgba is None:
+            if progress_callback is not None:
+                progress_callback("Low memory for alpha matting; using fast cutout...", 0.65)
+            return _predict_cutout_fast(src_img, model_name, progress_callback, cancel_event=cancel_event)
+
+        if not used_scaled or matted_rgba.size == rgba_src.size:
+            result = matted_rgba
+            matted_rgba = None
+            return result
+
+        alpha_mask = matted_rgba.getchannel("A").resize(rgba_src.size, Image.Resampling.LANCZOS)
+        try:
+            full_cutout = Image.new("RGBA", rgba_src.size, (0, 0, 0, 0))
+            full_cutout.paste(rgba_src, (0, 0), alpha_mask)
+            return full_cutout
+        finally:
+            alpha_mask.close()
     finally:
+        if matted_rgba is not None:
+            matted_rgba.close()
         rgba_src.close()
         if oriented is not src_img:
             oriented.close()
-
-    _check_cancelled(cancel_event)
-    if isinstance(raw_cutout, Image.Image):
-        return raw_cutout.convert("RGBA")
-    if isinstance(raw_cutout, (bytes, bytearray)):
-        with Image.open(io.BytesIO(raw_cutout)) as img:
-            return img.convert("RGBA")
-    return Image.fromarray(raw_cutout).convert("RGBA")
 
 
 def build_bg_output_path(
