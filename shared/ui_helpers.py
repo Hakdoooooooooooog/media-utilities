@@ -1,20 +1,13 @@
+from __future__ import annotations
+
+import contextlib
 import io
+import threading
 import tkinter as tk
-
-DEFAULT_ACCENT = "#1f6aa5"
-DEFAULT_ACCENT_HOVER = "#144870"
-DEFAULT_BORDER = "#2a3038"
-
-DONE_COLOR = "#2ea043"
-DONE_HOVER = "#238636"
-DONE_TEXT = "#56d364"
-
-ERR_COLOR = "#da3633"
-ERR_TEXT = "#f85149"
 
 
 class _HoverTooltip:
-    """Hover tooltip popup for UI widgets."""
+    """Hover tooltip popup bound cleanly to widget lifetime."""
 
     def __init__(self, widget: tk.Misc, text: str, delay_ms: int = 300):
         self.widget = widget
@@ -22,38 +15,47 @@ class _HoverTooltip:
         self.delay_ms = delay_ms
         self._after_id: str | None = None
         self._tip_win: tk.Toplevel | None = None
-        
+
         try:
+            widget._mu_tooltip = self  # type: ignore[attr-defined]
             self.widget.bind("<Enter>", self._schedule, add="+")
             self.widget.bind("<Leave>", self._hide, add="+")
             self.widget.bind("<ButtonPress>", self._hide, add="+")
+            self.widget.bind("<Unmap>", self._hide, add="+")
+            self.widget.bind("<Destroy>", self._on_destroy, add="+")
         except (NotImplementedError, AttributeError, tk.TclError):
             pass
 
-    def _schedule(self, _event=None):
-        self._cancel_timer()
-        self._after_id = self.widget.after(self.delay_ms, self._show)
+    def update_text(self, text: str) -> None:
+        self.text = text
 
-    def _cancel_timer(self):
+    def _schedule(self, _event=None) -> None:
+        self._cancel_timer()
+        try:
+            if self.widget.winfo_exists():
+                self._after_id = self.widget.after(self.delay_ms, self._show)
+        except tk.TclError:
+            pass
+
+    def _cancel_timer(self) -> None:
         if self._after_id is not None:
-            try:
+            with contextlib.suppress(tk.TclError, ValueError):
                 self.widget.after_cancel(self._after_id)
-            except Exception:
-                pass
             self._after_id = None
 
-    def _show(self):
+    def _show(self) -> None:
         self._after_id = None
-        if self._tip_win is not None or not self.widget.winfo_exists():
+        try:
+            if self._tip_win is not None or not self.widget.winfo_exists() or not self.text:
+                return
+        except tk.TclError:
             return
 
         tip = tk.Toplevel(self.widget)
         tip.wm_overrideredirect(True)
         tip.configure(bg="#2b323d")
-        try:
+        with contextlib.suppress(tk.TclError):
             tip.attributes("-topmost", True)
-        except Exception:
-            pass
 
         label = tk.Label(
             tip,
@@ -72,50 +74,84 @@ class _HoverTooltip:
         x = self.widget.winfo_rootx() + 8
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
 
-        screen_w = self.widget.winfo_screenwidth()
-        screen_h = self.widget.winfo_screenheight()
+        try:
+            vx = self.widget.winfo_vrootx()
+            vy = self.widget.winfo_vrooty()
+            vw = max(self.widget.winfo_vrootwidth(), self.widget.winfo_screenwidth())
+            vh = max(self.widget.winfo_vrootheight(), self.widget.winfo_screenheight())
+        except tk.TclError:
+            vx, vy = 0, 0
+            vw = self.widget.winfo_screenwidth()
+            vh = self.widget.winfo_screenheight()
+
         w = tip.winfo_reqwidth()
         h = tip.winfo_reqheight()
 
-        if x + w > screen_w - 12:
-            x = max(12, screen_w - w - 12)
-        if y + h > screen_h - 12:
-            y = max(12, self.widget.winfo_rooty() - h - 6)
+        if x + w > vx + vw - 12:
+            x = max(vx + 12, vx + vw - w - 12)
+        if y + h > vy + vh - 12:
+            y = max(vy + 12, self.widget.winfo_rooty() - h - 6)
 
         tip.wm_geometry(f"+{x}+{y}")
         self._tip_win = tip
 
-    def _hide(self, _event=None):
+    def _hide(self, _event=None) -> None:
         self._cancel_timer()
         if self._tip_win is not None:
-            try:
+            with contextlib.suppress(tk.TclError):
                 self._tip_win.destroy()
-            except Exception:
-                pass
             self._tip_win = None
+
+    def _on_destroy(self, _event=None) -> None:
+        self._hide()
 
 
 class _LogStream(io.TextIOBase):
-    """Forwards stdout lines from worker threads into the log box."""
+    """Thread-safe stream forwarding lines into an emit callback with bounded buffering."""
+
+    MAX_BUFFER_CHARS = 16_384
 
     def __init__(self, emit_fn):
         super().__init__()
         self._emit_fn = emit_fn
         self._buf = ""
+        self._lock = threading.Lock()
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
 
     def write(self, s: str) -> int:
         if not s:
             return 0
-        self._buf += s
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            cleaned = line.strip()
-            if cleaned:
-                level = "WARN" if cleaned.lower().startswith("warning") else "INFO"
-                self._emit_fn(cleaned, level)
+        lines_to_emit: list[tuple[str, str]] = []
+        with self._lock:
+            self._buf += s.replace("\r\n", "\n").replace("\r", "\n")
+            if len(self._buf) > self.MAX_BUFFER_CHARS and "\n" not in self._buf:
+                lines_to_emit.append((self._buf.strip(), "INFO"))
+                self._buf = ""
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                cleaned = line.strip()
+                if cleaned:
+                    low = cleaned.lower()
+                    level = "WARN" if low.startswith("warning") else ("ERR" if low.startswith("error") else "INFO")
+                    lines_to_emit.append((cleaned, level))
+        for text, level in lines_to_emit:
+            self._emit_fn(text, level)
         return len(s)
 
-    def flush(self):
-        if self._buf.strip():
-            self._emit_fn(self._buf.strip(), "INFO")
+    def flush(self) -> None:
+        leftover = ""
+        with self._lock:
+            if self._buf.strip():
+                leftover = self._buf.strip()
             self._buf = ""
+        if leftover:
+            self._emit_fn(leftover, "INFO")

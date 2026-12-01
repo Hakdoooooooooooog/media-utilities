@@ -9,11 +9,17 @@ __pycache__/
 .Python
 build/
 dist/
+.pytest_cache/
+.ruff_cache/
 
-# Project-local ONNX / rembg model weights & caches
+# Generated build/version files & local tools/caches
+shared/_version.py
 .u2net/
+.numba_cache/
 .cache/
 *.onnx
+tools/
+logs/
 
 # Generated media outputs & temporary files
 compressed/

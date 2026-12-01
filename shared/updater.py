@@ -1,24 +1,25 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-import hashlib
-import json
+import contextlib
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import threading
-import urllib.request
+import tkinter as tk
 import webbrowser
-import zipfile
+from collections.abc import Callable
+
 import customtkinter as ctk
 
-from shared.config_store import BASE_DIR
+from shared.constants import GITHUB_ALLOWED_HOSTS
+from shared.logging_setup import get_logger
+from shared.security import validate_https_url
 from shared.ui_styles import (
     APP_BG,
     BORDER_SUBTLE,
+    DANGER_BG,
+    DANGER_HOVER,
+    DANGER_TEXT,
     DEFAULT_ACCENT,
     DEFAULT_ACCENT_HOVER,
     DONE_TEXT,
@@ -28,107 +29,47 @@ from shared.ui_styles import (
     FONT_SMALL,
     FONT_SMALL_BOLD,
     INPUT_BG,
+    MENU_STYLE,
     SMALL_BTN_STYLE,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
 )
+from shared.updater_core import (
+    ReleaseInfo,
+    build_combined_history_markdown,
+    download_and_apply_windows_update,
+    fetch_latest_release,
+    fetch_release_history,
+    format_release_date,
+    select_windows_release_assets,
+)
+from shared.version import get_app_version, is_newer_version, parse_semver
 
-def _resolve_app_version() -> str:
-    try:
-        from shared._version import APP_VERSION as stamped  # type: ignore[import-not-found]
-        if stamped:
-            return str(stamped).lstrip("vV")
-    except Exception:
-        pass
-    if not getattr(sys, "frozen", False):
-        try:
-            res = subprocess.run(
-                ["git", "describe", "--tags", "--abbrev=0"],
-                cwd=BASE_DIR,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip().lstrip("vV")
-        except Exception:
-            pass
-    return "0.0.0-dev"
-
-
-APP_VERSION = _resolve_app_version()
-GITHUB_REPO = "Hakdoooooooooooog/media-utilities"
-LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+logger = get_logger(__name__)
 
 _INLINE_MD_RE = re.compile(r"(\*\*`[^`]+`\*\*|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))")
 
+parse_version = parse_semver
 
-@dataclass
-class ReleaseInfo:
-    version: str
-    tag_name: str
-    name: str
-    notes: str
-    html_url: str
-    zip_url: str | None
-    sha256_url: str | None
-
-
-def parse_version(tag: str) -> tuple[int, ...]:
-    nums = re.findall(r"\d+", tag or "")
-    return tuple(int(n) for n in nums[:4]) if nums else (0,)
-
-
-def is_newer_version(latest: str, current: str = APP_VERSION) -> bool:
-    a = parse_version(latest)
-    b = parse_version(current)
-    max_len = max(len(a), len(b))
-    return a + (0,) * (max_len - len(a)) > b + (0,) * (max_len - len(b))
+__all__ = [
+    "ReleaseInfo",
+    "UpdateDialog",
+    "build_combined_history_markdown",
+    "fetch_latest_release",
+    "fetch_release_history",
+    "format_release_date",
+    "get_app_version",
+    "is_newer_version",
+    "parse_version",
+    "select_windows_release_assets",
+]
 
 
-def fetch_latest_release(timeout: int = 10) -> ReleaseInfo:
-    req = urllib.request.Request(
-        LATEST_RELEASE_API,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"MediaUtilities/{APP_VERSION}",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    tag = str(data.get("tag_name") or "").strip()
-    version = tag.lstrip("vV") or "0.0.0"
-    name = str(data.get("name") or tag or f"v{version}").strip()
-    notes = str(data.get("body") or "No release notes provided.").strip()
-    html_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest")
-
-    zip_url = None
-    sha_url = None
-    for asset in data.get("assets", []):
-        aname = str(asset.get("name") or "").lower()
-        dl = asset.get("browser_download_url")
-        if not dl:
-            continue
-        if aname.endswith(".zip") and "win" in aname:
-            zip_url = str(dl)
-        elif aname.endswith(".zip") and zip_url is None:
-            zip_url = str(dl)
-        elif aname.endswith(".sha256"):
-            sha_url = str(dl)
-
-    return ReleaseInfo(
-        version=version,
-        tag_name=tag or f"v{version}",
-        name=name,
-        notes=notes,
-        html_url=html_url,
-        zip_url=zip_url,
-        sha256_url=sha_url,
-    )
+def __getattr__(name: str):
+    if name == "APP_VERSION":
+        return get_app_version()
+    raise AttributeError(name)
 
 
 def _render_markdown_into_textbox(textbox: ctk.CTkTextbox, md_text: str) -> None:
@@ -144,8 +85,9 @@ def _render_markdown_into_textbox(textbox: ctk.CTkTextbox, md_text: str) -> None
     tb.tag_configure("bullet", font=("Segoe UI", 10), foreground="#cbd5e1", lmargin1=10, lmargin2=22, spacing3=3)
     tb.tag_configure("bold", font=("Segoe UI", 10, "bold"), foreground="#f1f5f9")
     tb.tag_configure("code", font=("Consolas", 10), foreground="#93c5fd")
-    tb.tag_configure("codeblock", font=("Consolas", 9), foreground="#bae6fd", background="#141c27", lmargin1=12, lmargin2=12)
-    tb.tag_configure("link", font=("Segoe UI", 10, "underline"), foreground="#60a5fa")
+    tb.tag_configure(
+        "codeblock", font=("Consolas", 9), foreground="#bae6fd", background="#141c27", lmargin1=12, lmargin2=12
+    )
     tb.tag_configure("rule", font=("Segoe UI", 4), foreground="#262d37", spacing1=4, spacing3=4)
 
     def _insert_inline(text: str, base_tag: str) -> None:
@@ -162,7 +104,7 @@ def _render_markdown_into_textbox(textbox: ctk.CTkTextbox, md_text: str) -> None
                 tb.insert("end", tok[1:-1], (base_tag, "code"))
             elif tok.startswith("[") and "](" in tok:
                 label = tok[1 : tok.index("](")]
-                tb.insert("end", label, (base_tag, "link"))
+                tb.insert("end", label, (base_tag, "bold"))
             pos = m.end()
         if pos < len(text):
             tb.insert("end", text[pos:], (base_tag,))
@@ -184,7 +126,7 @@ def _render_markdown_into_textbox(textbox: ctk.CTkTextbox, md_text: str) -> None
             continue
 
         if stripped in ("---", "***", "___"):
-            tb.insert("end", "─" * 58 + "\n", ("rule",))
+            tb.insert("end", "─" * 64 + "\n", ("rule",))
             continue
 
         if stripped.startswith("### "):
@@ -207,141 +149,219 @@ def _render_markdown_into_textbox(textbox: ctk.CTkTextbox, md_text: str) -> None
     tb.configure(state="disabled")
 
 
-def _download_and_apply_windows_update(
-    release: ReleaseInfo,
-    progress_cb: Callable[[str, float], None],
-    on_ready_to_exit: Callable[[], object],
-):
-    if not release.zip_url:
-        raise RuntimeError("No downloadable Windows ZIP asset was found on this release.")
-
-    update_root = tempfile.mkdtemp(prefix="media_util_update_")
-    zip_path = os.path.join(update_root, "update.zip")
-    extract_dir = os.path.join(update_root, "extracted")
-    os.makedirs(extract_dir, exist_ok=True)
-
-    headers = {"User-Agent": f"MediaUtilities/{APP_VERSION}"}
-    req = urllib.request.Request(release.zip_url, headers=headers)
-
-    progress_cb(f"Downloading {release.tag_name}...", 0.05)
-    hasher = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as out_f:
-        total = int(resp.headers.get("Content-Length") or 0)
-        done = 0
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            out_f.write(chunk)
-            hasher.update(chunk)
-            done += len(chunk)
-            if total > 0:
-                mb_done = done / (1024 * 1024)
-                mb_tot = total / (1024 * 1024)
-                progress_cb(
-                    f"Downloading {release.tag_name} ({mb_done:.1f} / {mb_tot:.1f} MB)...",
-                    0.05 + 0.70 * min(done / total, 1.0),
-                )
-
-    if release.sha256_url:
-        progress_cb("Verifying SHA-256 checksum...", 0.78)
-        sha_req = urllib.request.Request(release.sha256_url, headers=headers)
-        with urllib.request.urlopen(sha_req, timeout=20) as resp:
-            expected_line = resp.read().decode("utf-8", errors="ignore").strip()
-        expected_hash = expected_line.split()[0].lower() if expected_line else ""
-        actual_hash = hasher.hexdigest().lower()
-        if expected_hash and expected_hash != actual_hash:
-            raise RuntimeError("Downloaded update failed SHA-256 checksum verification.")
-
-    progress_cb("Extracting update...", 0.85)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(extract_dir)
-
-    source_root = extract_dir
-    for root, _dirs, files in os.walk(extract_dir):
-        if any(f.lower() == "mediautilities.exe" for f in files):
-            source_root = root
-            break
-
-    target_dir = os.path.abspath(BASE_DIR)
-    exe_path = os.path.join(target_dir, "MediaUtilities.exe")
-    bat_path = os.path.join(update_root, "apply_update.bat")
-
-    bat_content = (
-        "@echo off\r\n"
-        "timeout /t 2 /nobreak >nul\r\n"
-        f'robocopy "{source_root}" "{target_dir}" /E /R:5 /W:1 >nul\r\n'
-        f'start "" "{exe_path}"\r\n'
-        f'rmdir /s /q "{update_root}" >nul 2>&1\r\n'
-    )
-    with open(bat_path, "w", encoding="utf-8") as f:
-        f.write(bat_content)
-
-    progress_cb("Restarting to apply update...", 1.0)
-    subprocess.Popen(
-        ["cmd", "/c", bat_path],
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        close_fds=True,
-    )
-    on_ready_to_exit()
+def _dedupe_releases(primary: ReleaseInfo, extra: list[ReleaseInfo] | None) -> list[ReleaseInfo]:
+    items = list(extra) if extra else [primary]
+    if not any(r.tag_name == primary.tag_name for r in items):
+        items.insert(0, primary)
+    seen: set[str] = set()
+    unique: list[ReleaseInfo] = []
+    for rel in items:
+        key = rel.tag_name or rel.version
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(rel)
+    return unique
 
 
 class UpdateDialog(ctk.CTkToplevel):
-    """Modal showing formatted release notes and one-click install for a newer GitHub release."""
+    """Modal showing release notes, full release history, and verified one-click update install."""
 
-    def __init__(self, master, release: ReleaseInfo, on_exit_for_update: Callable[[], None]):
+    def __init__(
+        self,
+        master,
+        release: ReleaseInfo,
+        on_exit_for_update: Callable[[], None],
+        releases: list[ReleaseInfo] | None = None,
+    ):
         super().__init__(master)
-        self.title(f"Update Available — {release.tag_name}")
-        self.geometry("640x460")
-        self.minsize(520, 380)
-        self.configure(fg_color=APP_BG)
-        try:
-            self.transient(master)
-        except Exception:
-            pass
-
-        self._release = release
+        self._releases = _dedupe_releases(release, releases)
+        self._release = self._releases[0]
+        self._selected_release = self._release
         self._on_exit_for_update = on_exit_for_update
         self._installing = False
+        self._cancel_event = threading.Event()
+        self._app_ver = get_app_version()
+        self._has_update = is_newer_version(self._release.version, self._app_ver)
+
+        title_text = (
+            f"Update Available — {self._release.tag_name}"
+            if self._has_update
+            else f"Release History — v{self._app_ver}"
+        )
+        self.title(title_text)
+        self.geometry("760x500")
+        self.minsize(620, 420)
+        self.configure(fg_color=APP_BG)
+        with contextlib.suppress(tk.TclError):
+            self.transient(master)
+
+        self._view_var = tk.StringVar(value="Selected Release")
+        self._version_label_var = tk.StringVar(value="")
+        self._label_to_release: dict[str, ReleaseInfo] = {}
 
         self._build()
+        self._refresh_release_selector()
+        self._render_notes()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.bind("<Escape>", lambda _e: self._on_close())
+        self.bind("<Escape>", self._on_escape)
         self.after(20, self._bring_to_front)
 
-    def _bring_to_front(self):
+        if len(self._releases) <= 1:
+            self._load_history_async()
+
+    def _bring_to_front(self) -> None:
         try:
+            if not self.winfo_exists():
+                return
             self.lift()
-            self.attributes("-topmost", True)
             self.focus_force()
-            self.after(150, lambda: self.winfo_exists() and self.attributes("-topmost", False))
-        except Exception:
+            self.grab_set()
+        except tk.TclError:
             pass
 
-    def _build(self):
+    def _open_release_page(self) -> None:
+        target = self._release if self._view_var.get() == "All History" else self._selected_release
+        try:
+            safe_url = validate_https_url(target.html_url, GITHUB_ALLOWED_HOSTS)
+            webbrowser.open(safe_url)
+        except Exception as exc:
+            logger.warning("Blocked or failed opening release URL: %s", exc)
+            self.status_lbl.configure(text="Could not open GitHub URL.", text_color=ERR_TEXT)
+
+    def _format_selector_label(self, rel: ReleaseInfo, idx: int) -> str:
+        tags: list[str] = []
+        if idx == 0:
+            tags.append("Latest")
+        if rel.version.lstrip("vV") == self._app_ver.lstrip("vV"):
+            tags.append("Current")
+        if rel.prerelease:
+            tags.append("Pre")
+        date_str = format_release_date(rel.published_at)
+        parts = [rel.tag_name]
+        if date_str:
+            parts.append(date_str)
+        if tags:
+            parts.append(f"({', '.join(tags)})")
+        return "  •  ".join(parts)
+
+    def _refresh_release_selector(self) -> None:
+        self._label_to_release.clear()
+        labels: list[str] = []
+        selected_label: str | None = None
+        for idx, rel in enumerate(self._releases):
+            lbl = self._format_selector_label(rel, idx)
+            self._label_to_release[lbl] = rel
+            labels.append(lbl)
+            if rel.tag_name == self._selected_release.tag_name:
+                selected_label = lbl
+        if not labels:
+            return
+        self.version_menu.configure(values=labels)
+        chosen = selected_label or labels[0]
+        self._version_label_var.set(chosen)
+        self._selected_release = self._label_to_release[chosen]
+
+    def _on_version_selected(self, label: str) -> None:
+        rel = self._label_to_release.get(label)
+        if rel is None:
+            return
+        self._selected_release = rel
+        self._view_var.set("Selected Release")
+        self._sync_toolbar_state()
+        self._render_notes()
+
+    def _on_view_mode_changed(self, _mode: str) -> None:
+        self._sync_toolbar_state()
+        self._render_notes()
+
+    def _sync_toolbar_state(self) -> None:
+        is_all = self._view_var.get() == "All History"
+        self.version_menu.configure(state="disabled" if is_all else "normal")
+
+    def _render_notes(self) -> None:
+        if self._view_var.get() == "All History":
+            md = build_combined_history_markdown(self._releases, self._app_ver)
+            self.release_sub_lbl.configure(text=f"Showing {len(self._releases)} release(s)")
+        else:
+            rel = self._selected_release
+            date_str = format_release_date(rel.published_at)
+            sub = f"{rel.name}  •  {date_str}" if date_str and rel.name else (rel.name or date_str)
+            self.release_sub_lbl.configure(text=sub)
+            md = rel.notes
+        _render_markdown_into_textbox(self.notes_box, md)
+
+    def _load_history_async(self) -> None:
+        def _worker() -> None:
+            try:
+                history = fetch_release_history(limit=15, timeout=10)
+            except Exception as exc:
+                logger.debug("Release history fetch skipped: %s", exc)
+                return
+
+            def _apply() -> None:
+                if not self.winfo_exists():
+                    return
+                self._releases = _dedupe_releases(self._release, history)
+                self._refresh_release_selector()
+                self._render_notes()
+
+            with contextlib.suppress(tk.TclError):
+                if self.winfo_exists():
+                    self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _build(self) -> None:
         hdr = ctk.CTkFrame(self, fg_color="transparent")
         hdr.pack(fill="x", padx=18, pady=(14, 6))
 
+        if self._has_update:
+            heading = f"New Version Available: v{self._app_ver} → {self._release.tag_name}"
+        else:
+            heading = f"Up to Date — Media Utilities v{self._app_ver}"
+
         ctk.CTkLabel(
             hdr,
-            text=f"New Version Available: v{APP_VERSION} → {self._release.tag_name}",
+            text=heading,
             font=FONT_SECTION,
-            text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY if self._has_update else DONE_TEXT,
             anchor="w",
         ).pack(fill="x")
-        ctk.CTkLabel(
+        self.release_sub_lbl = ctk.CTkLabel(
             hdr,
             text=self._release.name,
             font=FONT_MICRO,
             text_color=TEXT_SECONDARY,
             anchor="w",
-        ).pack(fill="x", pady=(2, 0))
+        )
+        self.release_sub_lbl.pack(fill="x", pady=(2, 0))
 
-        ctk.CTkLabel(
-            self, text="Release Notes", font=FONT_SMALL_BOLD, text_color=TEXT_SECONDARY, anchor="w"
-        ).pack(fill="x", padx=18, pady=(4, 4))
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(4, 6))
 
-        notes_box = ctk.CTkTextbox(
+        self.view_seg = ctk.CTkSegmentedButton(
+            bar,
+            values=["Selected Release", "All History"],
+            variable=self._view_var,
+            command=self._on_view_mode_changed,
+            height=28,
+            font=FONT_MICRO,
+            width=220,
+        )
+        self.view_seg.pack(side="left")
+
+        self.version_menu = ctk.CTkOptionMenu(
+            bar,
+            values=[self._release.tag_name],
+            variable=self._version_label_var,
+            command=self._on_version_selected,
+            width=260,
+            **{**MENU_STYLE, "height": 28, "font": FONT_MICRO},
+        )
+        self.version_menu.pack(side="right")
+
+        self.notes_box = ctk.CTkTextbox(
             self,
             fg_color=INPUT_BG,
             text_color="#d5deea",
@@ -353,8 +373,7 @@ class UpdateDialog(ctk.CTkToplevel):
             padx=8,
             pady=6,
         )
-        notes_box.pack(fill="both", expand=True, padx=18, pady=(0, 10))
-        _render_markdown_into_textbox(notes_box, self._release.notes)
+        self.notes_box.pack(fill="both", expand=True, padx=18, pady=(0, 10))
 
         self.status_lbl = ctk.CTkLabel(
             self, text="", font=FONT_MICRO, text_color=TEXT_MUTED, anchor="w"
@@ -373,19 +392,22 @@ class UpdateDialog(ctk.CTkToplevel):
             btn_row,
             text="View on GitHub",
             width=116,
-            command=lambda: webbrowser.open(self._release.html_url),
+            command=self._open_release_page,
             **SMALL_BTN_STYLE,
         ).pack(side="left")
 
+        close_text = "Later" if self._has_update else "Close"
         self.later_btn = ctk.CTkButton(
-            btn_row, text="Later", width=72, command=self._on_close, **SMALL_BTN_STYLE
+            btn_row, text=close_text, width=76, command=self._on_close, **SMALL_BTN_STYLE
         )
         self.later_btn.pack(side="right")
 
         can_self_update = (
-            os.name == "nt"
+            self._has_update
+            and os.name == "nt"
             and getattr(sys, "frozen", False)
             and bool(self._release.zip_url)
+            and bool(self._release.sha256_url)
         )
         if can_self_update:
             self.install_btn = ctk.CTkButton(
@@ -400,12 +422,13 @@ class UpdateDialog(ctk.CTkToplevel):
                 command=self._start_install,
             )
             self.install_btn.pack(side="right", padx=(0, 8))
-        else:
-            note = (
-                "Running from source — download the release or run 'git pull' to update."
-                if not getattr(sys, "frozen", False)
-                else "Open GitHub to download the latest build."
-            )
+        elif self._has_update:
+            if not getattr(sys, "frozen", False):
+                note = "Running from source — download the release or run 'git pull' to update."
+            elif self._release.zip_url and not self._release.sha256_url:
+                note = "Release checksum missing — download manually from GitHub."
+            else:
+                note = "Open GitHub to download the latest build."
             self.status_lbl.configure(text=note, text_color=TEXT_SECONDARY)
             self.install_btn = ctk.CTkButton(
                 btn_row,
@@ -416,45 +439,91 @@ class UpdateDialog(ctk.CTkToplevel):
                 fg_color=DEFAULT_ACCENT,
                 hover_color=DEFAULT_ACCENT_HOVER,
                 corner_radius=7,
-                command=lambda: webbrowser.open(self._release.html_url),
+                command=self._open_release_page,
             )
             self.install_btn.pack(side="right", padx=(0, 8))
+        else:
+            self.status_lbl.configure(
+                text=f"Running latest available build (latest tag: {self._release.tag_name}).",
+                text_color=TEXT_SECONDARY,
+            )
+            self.install_btn = None
 
-    def _start_install(self):
-        if self._installing:
+    def _start_install(self) -> None:
+        if self._installing or self.install_btn is None:
             return
         self._installing = True
+        self._cancel_event.clear()
         self.install_btn.configure(state="disabled")
-        self.later_btn.configure(state="disabled")
+        self.later_btn.configure(
+            text="Cancel",
+            fg_color=DANGER_BG,
+            hover_color=DANGER_HOVER,
+            text_color=DANGER_TEXT,
+            command=self._cancel_install,
+        )
         self.progress.pack(fill="x", padx=18, pady=(4, 2), before=self.later_btn.master)
 
-        def _prog(msg: str, frac: float):
-            def _ui():
+        def _prog(msg: str, frac: float) -> None:
+            def _ui() -> None:
                 if self.winfo_exists():
                     self.status_lbl.configure(text=msg, text_color=DONE_TEXT if frac >= 1.0 else "#60a5fa")
                     self.progress.set(min(max(frac, 0.0), 1.0))
 
-            self.after(0, _ui)
+            with contextlib.suppress(tk.TclError):
+                if self.winfo_exists():
+                    self.after(0, _ui)
 
-        def _worker():
+        def _worker() -> None:
             try:
-                _download_and_apply_windows_update(
+                download_and_apply_windows_update(
                     self._release,
                     progress_cb=_prog,
-                    on_ready_to_exit=lambda: self.after(150, self._on_exit_for_update),
+                    on_ready_to_exit=lambda: self.winfo_exists() and self.after(150, self._on_exit_for_update),
+                    cancel_event=self._cancel_event,
                 )
             except Exception as exc:
-                def _fail():
+                logger.exception("Self-update failed: %s", exc)
+                cancelled = self._cancel_event.is_set()
+
+                def _fail() -> None:
                     self._installing = False
                     if self.winfo_exists():
-                        self.install_btn.configure(state="normal")
-                        self.later_btn.configure(state="normal")
-                        self.status_lbl.configure(text=f"Update failed: {exc}", text_color=ERR_TEXT)
+                        if self.install_btn is not None:
+                            self.install_btn.configure(state="normal")
+                        self.later_btn.configure(
+                            text="Later",
+                            fg_color=SMALL_BTN_STYLE["fg_color"],
+                            hover_color=SMALL_BTN_STYLE["hover_color"],
+                            text_color=SMALL_BTN_STYLE["text_color"],
+                            command=self._on_close,
+                        )
+                        msg = "Update cancelled." if cancelled else "Update failed. Check Activity Log for details."
+                        self.status_lbl.configure(text=msg, text_color=ERR_TEXT)
 
-                self.after(0, _fail)
+                with contextlib.suppress(tk.TclError):
+                    if self.winfo_exists():
+                        self.after(0, _fail)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_close(self):
-        if not self._installing:
-            self.destroy()
+    def _cancel_install(self) -> None:
+        if self._installing:
+            self._cancel_event.set()
+            self.later_btn.configure(state="disabled")
+            self.status_lbl.configure(text="Cancelling update...", text_color=TEXT_SECONDARY)
+
+    def _on_escape(self, _event=None) -> str:
+        if self._installing:
+            self._cancel_install()
+        else:
+            self._on_close()
+        return "break"
+
+    def _on_close(self) -> None:
+        if self._installing:
+            self._cancel_install()
+            return
+        with contextlib.suppress(tk.TclError):
+            self.grab_release()
+        self.destroy()

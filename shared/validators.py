@@ -4,19 +4,25 @@ import math
 import os
 import re
 
+from shared.paths import is_dir_writable_probe
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f]")
 _INVALID_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_WIN_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
 
 
 def clean_path(raw: str | None) -> str:
-    """Strips whitespace, surrounding quotes, and control/null characters from a path."""
+    """Strips whitespace, surrounding quotes, and all ASCII control characters from a path."""
     if not raw:
         return ""
-    cleaned = raw.replace("\x00", "").strip()
+    cleaned = _CONTROL_CHARS_RE.sub("", str(raw)).strip()
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
         cleaned = cleaned[1:-1].strip()
     return cleaned
@@ -28,10 +34,15 @@ def sanitize_filename(name: str, fallback: str = "output", max_len: int = 120) -
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned:
         return fallback
-    if cleaned.upper() in _RESERVED_WIN_NAMES:
-        cleaned = f"_{cleaned}"
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip(" .")
+    if not cleaned:
+        return fallback
+    base_stem = cleaned.split(".", 1)[0].strip().upper()
+    if base_stem in _RESERVED_WIN_NAMES:
+        cleaned = f"_{cleaned}"
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].rstrip(" .")
     return cleaned or fallback
 
 
@@ -101,6 +112,7 @@ def sanitize_output_file_path(
     raw: str | None,
     default_ext: str,
     input_paths: list[str] | tuple[str, ...] = (),
+    allowed_exts: set[str] | None = None,
 ) -> str | None:
     """Cleans and validates a user-provided output file path; returns None if empty."""
     cleaned = clean_path(raw)
@@ -114,12 +126,22 @@ def sanitize_output_file_path(
     base = os.path.basename(abs_p)
     stem, ext = os.path.splitext(base)
     safe_stem = sanitize_filename(stem, fallback="output")
-    norm_ext = ext.lower() if ext else (default_ext if default_ext.startswith(".") else f".{default_ext}")
-    final_path = os.path.join(parent, f"{safe_stem}{norm_ext}")
 
-    norm_final = os.path.normcase(final_path)
+    norm_default = default_ext.lower() if default_ext.startswith(".") else f".{default_ext.lower()}"
+    if ext:
+        base_ext = ext.split(":", 1)[0]
+        clean_ext = "." + _INVALID_WIN_CHARS_RE.sub("", base_ext.lstrip(".")).strip().lower()
+        norm_ext = clean_ext if len(clean_ext) > 1 else norm_default
+    else:
+        norm_ext = norm_default
+
+    if allowed_exts is not None and norm_ext not in allowed_exts:
+        raise ValueError(f"Unsupported output extension '{norm_ext}'.")
+
+    final_path = os.path.join(parent, f"{safe_stem}{norm_ext}")
+    real_final = os.path.normcase(os.path.realpath(final_path))
     for inp in input_paths:
-        if inp and os.path.normcase(os.path.abspath(inp)) == norm_final:
+        if inp and os.path.normcase(os.path.realpath(inp)) == real_final:
             raise ValueError("Output file path cannot be the same as an input file.")
     return final_path
 
@@ -140,17 +162,84 @@ def sanitize_output_dir_path(raw: str | None) -> str | None:
 
 
 def validate_writable_dir(dir_path: str) -> str:
-    """Ensures dir_path (or its drive/parent) can be created and written to."""
+    """
+    Validates that dir_path (or its nearest existing ancestor) is writable without creating
+    missing directories prematurely.
+    """
     abs_dir = os.path.abspath(dir_path)
     drive, _ = os.path.splitdrive(abs_dir)
     if drive and not os.path.exists(drive + os.sep):
         raise ValueError(f"Drive '{drive}' does not exist or is not accessible.")
+    if os.path.isfile(abs_dir):
+        raise ValueError(f"Output directory is not a valid folder: '{abs_dir}'.")
+
+    probe_target = abs_dir
+    while not os.path.exists(probe_target):
+        parent = os.path.dirname(probe_target)
+        if not parent or parent == probe_target:
+            break
+        probe_target = parent
+
+    if not os.path.isdir(probe_target):
+        raise ValueError(f"Output directory parent is not a valid folder: '{probe_target}'.")
+    if not is_dir_writable_probe(probe_target):
+        raise ValueError(f"Output directory is not writable: '{abs_dir}'.")
+    return abs_dir
+
+
+def ensure_writable_dir(dir_path: str) -> str:
+    """Validates, creates if missing, and verifies writability of dir_path."""
+    abs_dir = validate_writable_dir(dir_path)
     try:
         os.makedirs(abs_dir, exist_ok=True)
     except OSError as exc:
         raise ValueError(f"Cannot create output directory '{abs_dir}': {exc}") from exc
-    if not os.path.isdir(abs_dir):
-        raise ValueError(f"Output directory is not a valid folder: '{abs_dir}'.")
-    if not os.access(abs_dir, os.W_OK):
+    if not is_dir_writable_probe(abs_dir):
         raise ValueError(f"Output directory is not writable: '{abs_dir}'.")
     return abs_dir
+
+
+def validate_page_ranges_expr(range_expr: str, total_pages: int, max_pages: int = 50_000) -> list[int]:
+    """Parses 1-based page ranges (e.g. '1-3, 5') into sorted unique 0-based indices with bounds checks."""
+    if total_pages <= 0:
+        raise ValueError("PDF has 0 pages.")
+    if total_pages > max_pages:
+        raise ValueError(f"PDF page count ({total_pages}) exceeds supported limit ({max_pages}).")
+
+    cleaned = (range_expr or "").strip()
+    if not cleaned:
+        raise ValueError("Enter page numbers or ranges (e.g., 1-3, 5).")
+
+    indices: list[int] = []
+    seen: set[int] = set()
+
+    for token in cleaned.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+                raise ValueError(f"Invalid page range: '{part}'.")
+            start_p = int(bounds[0].strip())
+            end_p = int(bounds[1].strip())
+            if start_p < 1 or end_p > total_pages or start_p > end_p:
+                raise ValueError(f"Page range '{part}' is out of bounds (valid: 1-{total_pages}).")
+            for p in range(start_p - 1, end_p):
+                if p not in seen:
+                    seen.add(p)
+                    indices.append(p)
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Invalid page number: '{part}'.")
+            page_num = int(part)
+            if page_num < 1 or page_num > total_pages:
+                raise ValueError(f"Page {page_num} is out of bounds (valid: 1-{total_pages}).")
+            idx = page_num - 1
+            if idx not in seen:
+                seen.add(idx)
+                indices.append(idx)
+
+    if not indices:
+        raise ValueError("No valid pages selected.")
+    return indices

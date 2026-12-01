@@ -1,24 +1,55 @@
-from collections.abc import Callable
+from __future__ import annotations
+
+import contextlib
+import html as html_mod
+import io
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import zipfile
+from collections.abc import Callable
+from pathlib import Path
 
-from shared.validators import sanitize_filename
+from shared.constants import EXTRACT_DPI_OPTIONS, EXTRACT_FORMATS, IMAGE_EXTS, PDF_MODES
+from shared.job_runner import JobCancelledError, ProcessRegistry
+from shared.logging_setup import get_logger
+from shared.validators import sanitize_filename, validate_page_ranges_expr
+
+logger = get_logger(__name__)
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_HEX_COLOR_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 
-SUPPORTED_PDF_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
-PDF_MODES = [
-    "Merge PDFs",
-    "Split / Extract Pages",
-    "Images to PDF",
-    "PDF to DOCX",
-    "DOCX to PDF",
+SUPPORTED_PDF_IMAGE_EXTS = set(IMAGE_EXTS)
+MAX_DOCX_IMAGES = 500
+MAX_DOCX_IMAGE_BYTES = 100 * 1024 * 1024
+MAX_DOCX_PAGES = 2000
+
+__all__ = [
+    "EXTRACT_DPI_OPTIONS",
+    "EXTRACT_FORMATS",
+    "PDF_MODES",
+    "SUPPORTED_PDF_IMAGE_EXTS",
+    "build_pdf_output_path",
+    "docx_to_pdf",
+    "format_page_ranges",
+    "get_pdf_page_count",
+    "images_to_pdf",
+    "merge_pdfs",
+    "parse_page_ranges",
+    "pdf_to_docx",
+    "pdf_to_images",
+    "split_extract_pdf",
+    "split_pdf_to_individual_pdfs",
 ]
-EXTRACT_FORMATS = ["1 PDF", "Split PDFs", "PNG", "JPG"]
-EXTRACT_DPI_OPTIONS = ["150", "200", "300"]
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("PDF operation cancelled.")
 
 
 def get_pdf_page_count(input_path: str) -> int:
@@ -31,7 +62,7 @@ def get_pdf_page_count(input_path: str) -> int:
 
 def format_page_ranges(indices: list[int]) -> str:
     """Compresses sorted 0-based page indices into a compact 1-based range string."""
-    unique = sorted(set(i for i in indices if i >= 0))
+    unique = sorted({i for i in indices if i >= 0})
     if not unique:
         return ""
     ranges: list[str] = []
@@ -48,50 +79,7 @@ def format_page_ranges(indices: list[int]) -> str:
 
 def parse_page_ranges(range_expr: str, total_pages: int) -> list[int]:
     """Parses 1-based ranges like '1-3, 5, 8-10' into sorted unique 0-based indices."""
-    if total_pages <= 0:
-        raise ValueError("PDF has 0 pages.")
-
-    cleaned = range_expr.strip()
-    if not cleaned:
-        raise ValueError("Enter page numbers or ranges (e.g., 1-3, 5).")
-
-    indices: list[int] = []
-    seen: set[int] = set()
-
-    for token in cleaned.split(","):
-        part = token.strip()
-        if not part:
-            continue
-        if "-" in part:
-            bounds = part.split("-")
-            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
-                raise ValueError(f"Invalid page range: '{part}'.")
-            start_p = int(bounds[0].strip())
-            end_p = int(bounds[1].strip())
-            if start_p < 1 or end_p > total_pages or start_p > end_p:
-                raise ValueError(
-                    f"Page range '{part}' is out of bounds (valid: 1-{total_pages})."
-                )
-            for p in range(start_p - 1, end_p):
-                if p not in seen:
-                    seen.add(p)
-                    indices.append(p)
-        else:
-            if not part.isdigit():
-                raise ValueError(f"Invalid page number: '{part}'.")
-            page_num = int(part)
-            if page_num < 1 or page_num > total_pages:
-                raise ValueError(
-                    f"Page {page_num} is out of bounds (valid: 1-{total_pages})."
-                )
-            idx = page_num - 1
-            if idx not in seen:
-                seen.add(idx)
-                indices.append(idx)
-
-    if not indices:
-        raise ValueError("No valid pages selected.")
-    return indices
+    return validate_page_ranges_expr(range_expr, total_pages)
 
 
 def _sanitize_range_tag(page_ranges: str | None) -> str:
@@ -99,7 +87,7 @@ def _sanitize_range_tag(page_ranges: str | None) -> str:
         return ""
     cleaned = page_ranges.strip().replace(" ", "").replace(",", "_")
     safe = "".join(ch for ch in cleaned if ch.isdigit() or ch in ("-", "_"))
-    return f"_p{safe}" if safe else ""
+    return f"_p{safe[:40]}" if safe else ""
 
 
 def build_pdf_output_path(
@@ -126,7 +114,6 @@ def build_pdf_output_path(
         suffix_map = {"Split PDFs": "_split_pdfs", "PNG": "_png", "JPG": "_jpg"}
         return os.path.abspath(os.path.join(output_dir, f"{first_stem}{suffix_map[extract_format]}.zip"))
 
-    os.makedirs(output_dir, exist_ok=True)
     if mode == "Merge PDFs":
         filename = f"{first_stem}_merged.pdf"
     elif mode == "Split / Extract Pages":
@@ -153,7 +140,8 @@ def _atomic_write_pdf(writer, output_abs: str) -> None:
         os.replace(temp_path, output_abs)
     except BaseException:
         if os.path.exists(temp_path):
-            os.remove(temp_path)
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
         raise
 
 
@@ -163,8 +151,10 @@ def merge_pdfs(
     output_dir: str = "pdf_out",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Merges multiple PDF files in order into a single PDF."""
+    _check_cancelled(cancel_event)
     if len(input_paths) < 2:
         raise ValueError("Select at least 2 PDF files to merge.")
 
@@ -191,13 +181,18 @@ def merge_pdfs(
     total_pages = 0
 
     for idx, pdf_path in enumerate(abs_inputs, start=1):
+        _check_cancelled(cancel_event)
         if progress_callback is not None:
-            progress_callback(f"Reading {idx}/{total}: {os.path.basename(pdf_path)}", (idx - 1) / total * 0.85)
+            progress_callback(
+                f"Reading {idx}/{total}: {os.path.basename(pdf_path)}", (idx - 1) / total * 0.85
+            )
         reader = PdfReader(pdf_path)
         for page in reader.pages:
+            _check_cancelled(cancel_event)
             writer.add_page(page)
             total_pages += 1
 
+    _check_cancelled(cancel_event)
     if progress_callback is not None:
         progress_callback("Writing merged PDF...", 0.9)
 
@@ -207,7 +202,7 @@ def merge_pdfs(
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Merged {total} PDFs ({total_pages} pages) -> '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info("Merged %d PDFs (%d pages) -> '%s' (%.1f KB)", total, total_pages, output_abs, out_kb)
     return output_abs
 
 
@@ -218,8 +213,10 @@ def split_extract_pdf(
     output_dir: str = "pdf_out",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Extracts specified 1-based page numbers/ranges into a single new PDF."""
+    _check_cancelled(cancel_event)
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"PDF not found: {input_path}")
@@ -248,10 +245,14 @@ def split_extract_pdf(
     writer = PdfWriter()
     total_sel = len(selected_indices)
     for i, page_idx in enumerate(selected_indices, start=1):
+        _check_cancelled(cancel_event)
         if progress_callback is not None:
-            progress_callback(f"Extracting page {page_idx + 1} ({i}/{total_sel})...", 0.2 + 0.65 * (i / total_sel))
+            progress_callback(
+                f"Extracting page {page_idx + 1} ({i}/{total_sel})...", 0.2 + 0.65 * (i / total_sel)
+            )
         writer.add_page(reader.pages[page_idx])
 
+    _check_cancelled(cancel_event)
     if progress_callback is not None:
         progress_callback("Writing extracted PDF...", 0.9)
 
@@ -261,7 +262,7 @@ def split_extract_pdf(
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Extracted {total_sel} page(s) -> '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info("Extracted %d page(s) -> '%s' (%.1f KB)", total_sel, output_abs, out_kb)
     return output_abs
 
 
@@ -272,10 +273,10 @@ def split_pdf_to_individual_pdfs(
     output_dir: str = "pdf_out",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Splits each selected 1-based page into its own PDF packaged inside a single .zip archive."""
-    import io
-
+    _check_cancelled(cancel_event)
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"PDF not found: {input_path}")
@@ -308,6 +309,7 @@ def split_pdf_to_individual_pdfs(
     try:
         with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             for i, page_idx in enumerate(selected_indices, start=1):
+                _check_cancelled(cancel_event)
                 page_num = page_idx + 1
                 if progress_callback is not None:
                     progress_callback(
@@ -322,14 +324,15 @@ def split_pdf_to_individual_pdfs(
         os.replace(temp_zip, output_abs)
     except BaseException:
         if os.path.exists(temp_zip):
-            os.remove(temp_zip)
+            with contextlib.suppress(OSError):
+                os.remove(temp_zip)
         raise
 
     if progress_callback is not None:
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Split {total_sel} page(s) into ZIP -> '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info("Split %d page(s) into ZIP -> '%s' (%.1f KB)", total_sel, output_abs, out_kb)
     return output_abs
 
 
@@ -342,10 +345,10 @@ def pdf_to_images(
     dpi: int = 200,
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Renders selected 1-based PDF pages to PNG or JPG images packaged inside a single .zip archive."""
-    import io
-
+    _check_cancelled(cancel_event)
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"PDF not found: {input_path}")
@@ -387,11 +390,12 @@ def pdf_to_images(
         total_pages = len(doc)
         selected_indices = parse_page_ranges(page_ranges, total_pages)
         pad = max(2, len(str(total_pages)))
-        scale = max(float(dpi), 72.0) / 72.0
+        scale = min(max(float(dpi), 72.0), 600.0) / 72.0
         total_sel = len(selected_indices)
 
         with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             for i, page_idx in enumerate(selected_indices, start=1):
+                _check_cancelled(cancel_event)
                 page_num = page_idx + 1
                 if progress_callback is not None:
                     progress_callback(
@@ -404,7 +408,11 @@ def pdf_to_images(
                 try:
                     buf = io.BytesIO()
                     if pil_fmt == "JPEG":
-                        pil_img.convert("RGB").save(buf, format="JPEG", quality=92)
+                        rgb = pil_img.convert("RGB")
+                        try:
+                            rgb.save(buf, format="JPEG", quality=92)
+                        finally:
+                            rgb.close()
                     else:
                         pil_img.save(buf, format="PNG")
                     zf.writestr(f"page_{page_num:0{pad}d}{ext}", buf.getvalue())
@@ -415,7 +423,8 @@ def pdf_to_images(
         os.replace(temp_zip, output_abs)
     except BaseException:
         if os.path.exists(temp_zip):
-            os.remove(temp_zip)
+            with contextlib.suppress(OSError):
+                os.remove(temp_zip)
         raise
     finally:
         doc.close()
@@ -424,7 +433,14 @@ def pdf_to_images(
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Rendered {total_sel} page(s) as {fmt_upper} ({dpi} DPI) -> '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info(
+        "Rendered %d page(s) as %s (%d DPI) -> '%s' (%.1f KB)",
+        total_sel,
+        fmt_upper,
+        dpi,
+        output_abs,
+        out_kb,
+    )
     return output_abs
 
 
@@ -434,8 +450,10 @@ def pdf_to_docx(
     output_dir: str = "pdf_out",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Converts a digital PDF file into an editable Word (.docx) document using pdf2docx."""
+    _check_cancelled(cancel_event)
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"PDF not found: {input_path}")
@@ -465,10 +483,13 @@ def pdf_to_docx(
 
     cv = Converter(input_abs)
     try:
+        _check_cancelled(cancel_event)
         cv.convert(temp_path)
+        _check_cancelled(cancel_event)
     except BaseException:
         if os.path.exists(temp_path):
-            os.remove(temp_path)
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
         raise
     finally:
         cv.close()
@@ -479,7 +500,7 @@ def pdf_to_docx(
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Converted PDF to DOCX -> '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info("Converted PDF to DOCX -> '%s' (%.1f KB)", output_abs, out_kb)
     return output_abs
 
 
@@ -498,14 +519,140 @@ def _find_libreoffice() -> str | None:
     return None
 
 
+def _convert_docx_via_word_com(input_abs: str, output_abs: str, dest_dir: str) -> None:
+    import pythoncom  # type: ignore[import-not-found]
+    import win32com.client  # type: ignore[import-not-found]
+
+    fd, temp_pdf = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
+    os.close(fd)
+
+    pythoncom.CoInitialize()
+    word = None
+    doc = None
+    succeeded = False
+    try:
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
+        # 3 = msoAutomationSecurityForceDisable: blocks macros in untrusted documents
+        word.AutomationSecurity = 3
+        doc = word.Documents.Open(
+            input_abs,
+            ConfirmConversions=False,
+            ReadOnly=True,
+            AddToRecentFiles=False,
+        )
+        doc.SaveAs(os.path.abspath(temp_pdf), FileFormat=17)  # 17 = wdFormatPDF
+        succeeded = True
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(False)
+            except Exception as exc:
+                logger.debug("Word doc.Close warning: %s", exc)
+        if word is not None:
+            try:
+                word.Quit()
+            except Exception as exc:
+                logger.debug("Word word.Quit warning: %s", exc)
+        with contextlib.suppress(Exception):
+            pythoncom.CoUninitialize()
+
+    if not succeeded:
+        if os.path.exists(temp_pdf):
+            with contextlib.suppress(OSError):
+                os.remove(temp_pdf)
+        raise RuntimeError("Word COM export did not complete.")
+
+    try:
+        os.replace(temp_pdf, output_abs)
+    except BaseException:
+        if os.path.exists(temp_pdf):
+            with contextlib.suppress(OSError):
+                os.remove(temp_pdf)
+        raise
+
+
+def _convert_docx_via_libreoffice(
+    soffice: str,
+    input_abs: str,
+    output_abs: str,
+    dest_dir: str,
+    cancel_event: threading.Event | None,
+    process_registry: ProcessRegistry | None,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="media_util_lo_") as tmp_dir:
+        lo_profile = os.path.join(tmp_dir, "lo_profile")
+        os.makedirs(lo_profile, exist_ok=True)
+        profile_uri = Path(lo_profile).as_uri()
+
+        proc = subprocess.Popen(
+            [
+                soffice,
+                f"-env:UserInstallation={profile_uri}",
+                "--headless",
+                "--norestore",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                tmp_dir,
+                input_abs,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=_NO_WINDOW,
+        )
+        if process_registry is not None:
+            process_registry.register(proc)
+
+        try:
+            deadline = 120.0
+            elapsed = 0.0
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.terminate()
+                    raise JobCancelledError("DOCX to PDF cancelled.")
+                if elapsed >= deadline:
+                    proc.kill()
+                    raise RuntimeError("LibreOffice conversion timed out after 120s.")
+                try:
+                    proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    elapsed += 0.25
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if process_registry is not None:
+                process_registry.unregister(proc)
+
+        stem = os.path.splitext(os.path.basename(input_abs))[0]
+        produced = os.path.join(tmp_dir, f"{stem}.pdf")
+        if proc.returncode != 0 or not os.path.isfile(produced):
+            raise RuntimeError(f"LibreOffice conversion failed: {(stderr or stdout).strip()}")
+
+        fd, temp_pdf = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
+        os.close(fd)
+        try:
+            shutil.copyfile(produced, temp_pdf)
+            os.replace(temp_pdf, output_abs)
+        except BaseException:
+            if os.path.exists(temp_pdf):
+                with contextlib.suppress(OSError):
+                    os.remove(temp_pdf)
+            raise
+
+
 def docx_to_pdf(
     input_path: str,
     output_path: str | None = None,
     output_dir: str = "pdf_out",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    process_registry: ProcessRegistry | None = None,
 ) -> str:
-    """Converts a Word (.docx) document to PDF via Microsoft Word COM (Windows) or LibreOffice."""
+    """Converts a Word (.docx) document to PDF via Microsoft Word COM (Windows), LibreOffice, or built-in renderer."""
+    _check_cancelled(cancel_event)
     input_abs = os.path.abspath(input_path)
     if not os.path.isfile(input_abs):
         raise FileNotFoundError(f"DOCX not found: {input_path}")
@@ -524,77 +671,49 @@ def docx_to_pdf(
     if progress_callback is not None:
         progress_callback("Converting DOCX to PDF...", 0.25)
 
-    # Strategy 1: Microsoft Word COM on Windows (exact layout fidelity, no extra heavy runtime)
+    # Strategy 1: Microsoft Word COM on Windows
     word_err: Exception | None = None
     if os.name == "nt":
         try:
-            import pythoncom  # type: ignore[import-not-found]
-            import win32com.client  # type: ignore[import-not-found]
-
-            pythoncom.CoInitialize()
-            word = None
-            doc = None
-            try:
-                word = win32com.client.DispatchEx("Word.Application")
-                word.Visible = False
-                word.DisplayAlerts = 0
-                doc = word.Documents.Open(input_abs, ReadOnly=True)
-                fd, temp_pdf = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
-                os.close(fd)
-                try:
-                    doc.SaveAs(os.path.abspath(temp_pdf), FileFormat=17)  # 17 = wdFormatPDF
-                    os.replace(temp_pdf, output_abs)
-                except BaseException:
-                    if os.path.exists(temp_pdf):
-                        os.remove(temp_pdf)
-                    raise
-            finally:
-                if doc is not None:
-                    doc.Close(False)
-                if word is not None:
-                    word.Quit()
-                pythoncom.CoUninitialize()
-
+            _convert_docx_via_word_com(input_abs, output_abs, dest_dir)
             if progress_callback is not None:
                 progress_callback("Completed", 1.0)
             out_kb = os.path.getsize(output_abs) / 1024
-            print(f"Converted DOCX to PDF (Word) -> '{output_abs}' ({out_kb:.1f} KB)")
+            logger.info("Converted DOCX to PDF (Word) -> '%s' (%.1f KB)", output_abs, out_kb)
             return output_abs
         except Exception as exc:
             word_err = exc
+            logger.debug("Word COM unavailable/failed, trying fallback: %s", exc)
+
+    _check_cancelled(cancel_event)
 
     # Strategy 2: LibreOffice headless CLI fallback
     soffice = _find_libreoffice()
     if soffice:
-        with tempfile.TemporaryDirectory(prefix="media_util_lo_") as tmp_dir:
-            res = subprocess.run(
-                [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmp_dir, input_abs],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=_NO_WINDOW,
-            )
-            stem = os.path.splitext(os.path.basename(input_abs))[0]
-            produced = os.path.join(tmp_dir, f"{stem}.pdf")
-            if res.returncode != 0 or not os.path.isfile(produced):
-                raise RuntimeError(f"LibreOffice conversion failed: {res.stderr.strip() or res.stdout.strip()}")
-            shutil.move(produced, output_abs)
-
+        _convert_docx_via_libreoffice(
+            soffice, input_abs, output_abs, dest_dir, cancel_event, process_registry
+        )
         if progress_callback is not None:
             progress_callback("Completed", 1.0)
         out_kb = os.path.getsize(output_abs) / 1024
-        print(f"Converted DOCX to PDF (LibreOffice) -> '{output_abs}' ({out_kb:.1f} KB)")
+        logger.info("Converted DOCX to PDF (LibreOffice) -> '%s' (%.1f KB)", output_abs, out_kb)
         return output_abs
 
-    # Strategy 3: Built-in offline fallback using python-docx + PyMuPDF Story (no Word/LibreOffice needed)
+    _check_cancelled(cancel_event)
+
+    # Strategy 3: Built-in offline fallback using python-docx + PyMuPDF Story
     if os.path.splitext(input_abs)[1].lower() == ".docx":
         try:
-            _docx_to_pdf_builtin(input_abs, output_abs, progress_callback)
+            _docx_to_pdf_builtin(input_abs, output_abs, progress_callback, cancel_event=cancel_event)
             out_kb = os.path.getsize(output_abs) / 1024
-            print(
-                f"Converted DOCX to PDF (built-in offline engine) -> '{output_abs}' ({out_kb:.1f} KB)"
+            logger.info(
+                "Converted DOCX to PDF (built-in offline engine) -> '%s' (%.1f KB)",
+                output_abs,
+                out_kb,
             )
             return output_abs
+        except JobCancelledError:
+            raise
         except Exception as builtin_exc:
             raise RuntimeError(
                 f"DOCX to PDF failed (Word/LibreOffice unavailable; built-in fallback error: {builtin_exc})."
@@ -602,7 +721,8 @@ def docx_to_pdf(
 
     hint = f" (Word COM error: {word_err})" if word_err else ""
     raise RuntimeError(
-        "Legacy .doc conversion requires Microsoft Word or LibreOffice installed (save as .docx for built-in conversion)." + hint
+        "Legacy .doc conversion requires Microsoft Word or LibreOffice installed (save as .docx for built-in conversion)."
+        + hint
     )
 
 
@@ -610,17 +730,17 @@ def _docx_to_pdf_builtin(
     input_abs: str,
     output_abs: str,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """Renders a .docx file to PDF offline using python-docx + PyMuPDF (fitz.Story)."""
-    import html as html_mod
     import docx
+    import pymupdf  # Bundled with pdf2docx
     from docx.oxml.table import CT_Tbl
     from docx.oxml.text.paragraph import CT_P
     from docx.table import Table
     from docx.text.paragraph import Paragraph
-    import io
-    import pymupdf  # Bundled with pdf2docx
 
+    _check_cancelled(cancel_event)
     if progress_callback is not None:
         progress_callback("Parsing DOCX (built-in engine)...", 0.35)
 
@@ -630,12 +750,15 @@ def _docx_to_pdf_builtin(
 
     with tempfile.TemporaryDirectory(prefix="media_util_docx_") as img_dir:
         img_counter = 0
+        total_img_bytes = 0
 
         def _extract_run_images(run) -> list[str]:
-            nonlocal img_counter
+            nonlocal img_counter, total_img_bytes
             tags: list[str] = []
             blips = run._element.xpath(".//*[local-name()='blip']")
             for blip in blips:
+                if img_counter >= MAX_DOCX_IMAGES:
+                    break
                 r_id = blip.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed")
                 if not r_id or r_id not in doc.part.related_parts:
                     continue
@@ -643,10 +766,14 @@ def _docx_to_pdf_builtin(
                 ext = os.path.splitext(str(part.partname))[1].lower() or ".png"
                 if ext not in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"):
                     continue
+                blob = part.blob
+                if total_img_bytes + len(blob) > MAX_DOCX_IMAGE_BYTES:
+                    continue
+                total_img_bytes += len(blob)
                 img_counter += 1
                 fname = f"img_{img_counter}{ext}"
                 with open(os.path.join(img_dir, fname), "wb") as img_f:
-                    img_f.write(part.blob)
+                    img_f.write(blob)
                 tags.append(f'<img src="{fname}" style="max-width:100%; height:auto;" />')
             return tags
 
@@ -669,7 +796,9 @@ def _docx_to_pdf_builtin(
                 if run.underline:
                     txt = f"<u>{txt}</u>"
                 if run.font and run.font.color and run.font.color.rgb:
-                    txt = f'<span style="color:#{run.font.color.rgb};">{txt}</span>'
+                    hex_col = str(run.font.color.rgb).strip()
+                    if _HEX_COLOR_RE.fullmatch(hex_col):
+                        txt = f'<span style="color:#{hex_col};">{txt}</span>'
                 parts.append(txt)
 
             inner = "".join(parts)
@@ -703,6 +832,7 @@ def _docx_to_pdf_builtin(
 
         body_blocks: list[str] = []
         for child in doc.element.body.iterchildren():
+            _check_cancelled(cancel_event)
             if isinstance(child, CT_P):
                 body_blocks.append(_render_paragraph(Paragraph(child, doc)))
             elif isinstance(child, CT_Tbl):
@@ -732,13 +862,18 @@ def _docx_to_pdf_builtin(
         pdf_buf = io.BytesIO()
         writer = pymupdf.DocumentWriter(pdf_buf)
         more = 1
-        while more:
-            device = writer.begin_page(mediabox)
-            more, _ = story.place(where)
-            story.draw(device)
-            writer.end_page()
-        writer.close()
-        del writer
+        pages_written = 0
+        try:
+            while more and pages_written < MAX_DOCX_PAGES:
+                _check_cancelled(cancel_event)
+                device = writer.begin_page(mediabox)
+                more, _ = story.place(where)
+                story.draw(device)
+                writer.end_page()
+                pages_written += 1
+        finally:
+            writer.close()
+            del writer
 
         fd, temp_pdf = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
         os.close(fd)
@@ -748,7 +883,8 @@ def _docx_to_pdf_builtin(
             os.replace(temp_pdf, output_abs)
         except BaseException:
             if os.path.exists(temp_pdf):
-                os.remove(temp_pdf)
+                with contextlib.suppress(OSError):
+                    os.remove(temp_pdf)
             raise
 
     if progress_callback is not None:
@@ -761,8 +897,10 @@ def images_to_pdf(
     output_dir: str = "pdf_out",
     force: bool = False,
     progress_callback: Callable[[str, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
-    """Converts one or more images into a multi-page PDF."""
+    """Converts one or more images into a multi-page PDF with O(1) streaming memory usage."""
+    _check_cancelled(cancel_event)
     if not image_paths:
         raise ValueError("Select at least 1 image file.")
 
@@ -780,13 +918,19 @@ def images_to_pdf(
             f"Output already exists: '{output_abs}'. Enable Overwrite to replace."
         )
 
+    import pymupdf
     from PIL import Image, ImageOps
 
-    rgb_pages: list[Image.Image] = []
-    total = len(abs_images)
+    dest_dir = os.path.dirname(output_abs) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
+    os.close(fd)
 
+    total = len(abs_images)
+    pdf_doc = pymupdf.open()
     try:
         for idx, img_path in enumerate(abs_images, start=1):
+            _check_cancelled(cancel_event)
             if progress_callback is not None:
                 progress_callback(
                     f"Processing image {idx}/{total}: {os.path.basename(img_path)}",
@@ -794,44 +938,51 @@ def images_to_pdf(
                 )
             with Image.open(img_path) as raw_img:
                 oriented = ImageOps.exif_transpose(raw_img)
-                if oriented.mode in ("RGBA", "LA") or (
-                    oriented.mode == "P" and "transparency" in oriented.info
-                ):
-                    rgba = oriented.convert("RGBA")
-                    white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                    white_bg.paste(rgba, mask=rgba.split()[3])
-                    rgb_pages.append(white_bg)
-                else:
-                    rgb_pages.append(oriented.convert("RGB"))
+                rgb_img: Image.Image | None = None
+                try:
+                    if oriented.mode in ("RGBA", "LA") or (
+                        oriented.mode == "P" and "transparency" in oriented.info
+                    ):
+                        rgba = oriented.convert("RGBA")
+                        try:
+                            rgb_img = Image.new("RGB", rgba.size, (255, 255, 255))
+                            rgb_img.paste(rgba, mask=rgba.split()[3])
+                        finally:
+                            rgba.close()
+                    else:
+                        rgb_img = oriented.convert("RGB")
 
+                    w_pt = max(1.0, rgb_img.width * 72.0 / 150.0)
+                    h_pt = max(1.0, rgb_img.height * 72.0 / 150.0)
+                    buf = io.BytesIO()
+                    rgb_img.save(buf, format="JPEG", quality=92)
+                    page = pdf_doc.new_page(width=w_pt, height=h_pt)
+                    page.insert_image(page.rect, stream=buf.getvalue())
+                finally:
+                    if rgb_img is not None:
+                        rgb_img.close()
+                    if oriented is not raw_img:
+                        oriented.close()
+
+        _check_cancelled(cancel_event)
         if progress_callback is not None:
             progress_callback("Saving PDF...", 0.9)
 
-        dest_dir = os.path.dirname(output_abs) or "."
-        os.makedirs(dest_dir, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(suffix=".pdf", dir=dest_dir)
-        os.close(fd)
-        try:
-            first_page, *rest_pages = rgb_pages
-            first_page.save(
-                temp_path,
-                format="PDF",
-                resolution=150.0,
-                save_all=True,
-                append_images=rest_pages,
-            )
-            os.replace(temp_path, output_abs)
-        except BaseException:
-            if os.path.exists(temp_path):
+        pdf_doc.save(temp_path, deflate=True)
+    except BaseException:
+        pdf_doc.close()
+        if os.path.exists(temp_path):
+            with contextlib.suppress(OSError):
                 os.remove(temp_path)
-            raise
-    finally:
-        for im in rgb_pages:
-            im.close()
+        raise
+    else:
+        pdf_doc.close()
+
+    os.replace(temp_path, output_abs)
 
     if progress_callback is not None:
         progress_callback("Completed", 1.0)
 
     out_kb = os.path.getsize(output_abs) / 1024
-    print(f"Converted {total} image(s) -> '{output_abs}' ({out_kb:.1f} KB)")
+    logger.info("Converted %d image(s) -> '%s' (%.1f KB)", total, output_abs, out_kb)
     return output_abs

@@ -1,0 +1,40 @@
+[project]
+name = "media-utilities"
+version = "1.1.0"
+description = "Offline-first desktop utility suite for video compression, image background removal, and PDF/DOCX tools."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "customtkinter>=6.0.0",
+    "tkinterdnd2>=0.4.2",
+    "tqdm>=4.70.0",
+    "rembg[cpu]>=2.0.88",
+    "pillow>=10.0.0",
+    "pypdf>=5.0.0",
+    "pypdfium2>=4.30.0",
+    "pdf2docx>=0.5.8",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["builders", "shared"]
+combine-as-imports = true

@@ -39,7 +39,12 @@ if (-not (Test-Path $venvPy)) {
 
 Write-Host "Installing dependencies + PyInstaller..." -ForegroundColor Cyan
 if (Get-Command uv -ErrorAction SilentlyContinue) {
-    uv pip install -r requirements.txt pyinstaller
+    if (Test-Path (Join-Path $PSScriptRoot "uv.lock")) {
+        uv sync --frozen --no-dev
+        uv pip install pyinstaller
+    } else {
+        uv pip install -r requirements.txt pyinstaller
+    }
 } else {
     & $venvPy -m pip install -r requirements.txt pyinstaller
 }
