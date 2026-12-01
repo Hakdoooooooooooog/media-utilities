@@ -46,22 +46,34 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
 
 # 3. Build portable --onedir executable
 Write-Host "Building dist\MediaUtilities\MediaUtilities.exe (v$Version) ..." -ForegroundColor Cyan
-& $venvPy -m PyInstaller `
-    --noconfirm `
-    --clean `
-    --onedir `
-    --windowed `
-    --name "MediaUtilities" `
-    --collect-data customtkinter `
-    --collect-all tkinterdnd2 `
-    --collect-data rembg `
-    --collect-all onnxruntime `
-    --collect-all pypdfium2 `
-    --collect-submodules pdf2docx `
-    --collect-all fitz `
-    --recursive-copy-metadata rembg `
-    --recursive-copy-metadata pymatting `
-    gui.py
+$pyiArgs = @(
+    "--noconfirm",
+    "--clean",
+    "--onedir",
+    "--windowed",
+    "--name", "MediaUtilities",
+    "--collect-data", "customtkinter",
+    "--collect-all", "tkinterdnd2",
+    "--collect-data", "rembg",
+    "--collect-all", "onnxruntime",
+    "--collect-all", "pypdfium2",
+    "--collect-submodules", "pdf2docx",
+    "--collect-data", "docx",
+    "--collect-all", "fitz",
+    "--recursive-copy-metadata", "rembg",
+    "--recursive-copy-metadata", "pymatting"
+)
+
+$iconIco = Join-Path $PSScriptRoot "assets\app_icon.ico"
+$iconPng = Join-Path $PSScriptRoot "assets\app_icon.png"
+if (Test-Path $iconIco) {
+    $pyiArgs += @("--icon", $iconIco, "--add-data", "$iconIco;assets")
+}
+if (Test-Path $iconPng) {
+    $pyiArgs += @("--add-data", "$iconPng;assets")
+}
+
+& $venvPy -m PyInstaller @pyiArgs gui.py
 
 $distDir = Join-Path $PSScriptRoot "dist\MediaUtilities"
 Write-Host "`nBuild complete: $distDir\MediaUtilities.exe (v$Version)" -ForegroundColor Green

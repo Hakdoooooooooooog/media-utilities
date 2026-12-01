@@ -1,4 +1,5 @@
 from datetime import datetime
+import ctypes
 import json
 import os
 import subprocess
@@ -121,6 +122,15 @@ else:
         pass
 
 
+def _asset_path(rel_path: str) -> str:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = os.path.join(meipass, rel_path)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(BASE_DIR, rel_path)
+
+
 class MediaUtilitiesGUI(_BaseCTk):
     def __init__(self, initial_files: list[str] | None = None):
         super().__init__()
@@ -132,7 +142,13 @@ class MediaUtilitiesGUI(_BaseCTk):
         else:
             self.TkdndVersion = None
 
+        if os.name == "nt":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MediaUtilities.Desktop.App")
+            except Exception:
+                pass
         self.title(f"Media Utilities v{APP_VERSION}")
+        self._apply_app_icon()
         self._latest_release: ReleaseInfo | None = None
         self.geometry("760x475")
         self.minsize(680, 420)
@@ -176,6 +192,25 @@ class MediaUtilitiesGUI(_BaseCTk):
         targets = widgets if isinstance(widgets, list) else [widgets]
         for w in targets:
             self._tooltips.append(_HoverTooltip(w, text))
+
+    def _apply_app_icon(self):
+        ico_path = _asset_path(os.path.join("assets", "app_icon.ico"))
+        png_path = _asset_path(os.path.join("assets", "app_icon.png"))
+        if os.name == "nt" and os.path.isfile(ico_path):
+            def _set_ico():
+                try:
+                    self.iconbitmap(ico_path)
+                except Exception:
+                    pass
+            _set_ico()
+            # CustomTkinter reapplies its default icon ~200ms after init on Windows
+            self.after(220, _set_ico)
+        elif os.path.isfile(png_path):
+            try:
+                self._app_icon_img = tk.PhotoImage(file=png_path)
+                self.wm_iconphoto(True, self._app_icon_img)
+            except Exception:
+                pass
 
     def _build_ui(self):
         # 1. Slim 30px status bar pinned to very bottom (with Logs modal button)
