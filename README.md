@@ -10,12 +10,13 @@ A fast, offline-first desktop utility suite built with Python and CustomTkinter 
 
 - **On-the-Fly Desktop GUI (`gui.py` + `shared/`):**
   - Switch between **Compress Video**, **Remove BG**, and **PDF Tools** from the header segmented tabs.
-  - **Zero-Dialog Input:** Drag and drop files anywhere on the window (auto-switches to the matching tool), press `Ctrl+V` to paste screenshots or copied files from Explorer, or right-click files via **Send to → Media Utilities** (`SendTo_MediaUtilities.bat`).
-  - **Keyboard Flow:** `Ctrl+Enter` to run, `Esc` to cancel, `Ctrl+L` to open the popout **Activity Log** modal, `Delete` / `Alt+Up` / `Alt+Down` to manage PDF/image queues.
-  - **Sanitized Paths & Custom Output Folders:** Codebase-wide input/output validation (`shared/validators.py`) strips invalid filename characters, filters duplicate/unsupported inputs, checks folder writability before starting jobs, and remembers custom output directories cleanly across new files.
+  - **Zero-Dialog Input:** Drag and drop files anywhere on the window (auto-switches to the matching tool with drop-target highlighting and mixed-type warnings), press `Ctrl+V` to paste screenshots or copied files from Explorer, or pass file paths via CLI arguments.
+  - **Keyboard Flow:** `Ctrl+Enter` to run, `Esc` to cancel, `Ctrl+L` to open the popout **Activity Log** modal, `Delete` / `Alt+Up` / `Alt+Down` / `Alt+Left` / `Alt+Right` to manage queues.
+  - **Sanitized Paths & Smart Portable-First Storage:** Codebase-wide input/output validation (`shared/validators.py`) strips invalid filename characters, filters duplicate/unsupported inputs, checks real directory writability before starting jobs, and stays portable when the app folder is writable—automatically falling back to per-user app data (`%LOCALAPPDATA%\MediaUtilities`) and `~/Downloads/MediaUtilities` when installed in read-only locations.
   - **One-Click Output Handoff:** **Reveal Output** highlights the exact generated file in Windows Explorer (or opens the output folder).
-  - **Built-In Auto-Updater:** Displays the current version pill in the status bar, checks GitHub Releases on startup or on click, previews formatted Markdown release notes, verifies `.sha256` checksums, and updates portable Windows `.exe` builds in place while preserving `config.json`, `.u2net/`, `tools/`, and all outputs.
-  - **Diff-Gated Auto-Save & Profiles:** Persists real configuration changes to `config.json` with reusable presets (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) and a `400ms` JSON-diffed auto-save that ignores ephemeral UI actions (dropping files, clicking PDF page checkboxes, or changing filenames within the same folder).
+  - **Built-In Verified Auto-Updater:** Displays the current version pill in the status bar, checks GitHub Releases on startup or on click, previews formatted Markdown release notes, enforces mandatory `.sha256` verification + safe ZIP extraction, and updates portable Windows `.exe` builds in place while preserving `config.json`, `.u2net/`, `tools/`, and all outputs.
+  - **Rotating Logs & Enhanced Activity Log Modal:** Writes structured diagnostics to `logs/app.log` (rotated automatically) and offers level filtering (`All` / `WARN+` / `ERR`), color-coded entries, smart auto-scroll, and `Export` in the Activity Log modal.
+  - **Diff-Gated Auto-Save & Profiles:** Persists configuration changes atomically to `config.json` with themed profile dialogs (`Save`, `Revert`, `New`, `Duplicate`, `Rename`, `Delete`) and a `400ms` JSON-diffed auto-save.
 
 - **Target-Size Video Compression (`builders/compress_video/compress.py`):**
   - Compresses single videos or multi-file batches (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.m4v`, `.flv`, `.wmv`, `.ts`, `.m2ts`, `.mts`, `.mpg`, `.mpeg`, `.3gp`, `.ogv`) to a target file size (MB) with a 5% container overhead buffer.
@@ -48,51 +49,63 @@ A fast, offline-first desktop utility suite built with Python and CustomTkinter 
 ```text
 media-utilities/
 ├── .github/workflows/
+│   ├── ci.yml                      # PR/push Ruff lint + Pytest gate (uv --frozen)
 │   └── release.yml                 # Tag-driven Windows EXE build & Draft Release CI
 ├── .u2net/                         # Local ONNX model cache (auto-created, gitignored)
 ├── .numba_cache/                   # Optional Numba JIT cache for Alpha Matting (gitignored)
-├── tools/ffmpeg/                   # Auto-downloaded Windows FFmpeg/FFprobe (gitignored)
+├── tools/ffmpeg/                   # Auto-downloaded verified FFmpeg/FFprobe (gitignored)
+├── logs/                           # Rotating diagnostic app.log files (gitignored)
 ├── bg_removed/                     # Default output directory for cutouts
 ├── compressed/                     # Default output directory for compressed videos
 ├── pdf_out/                        # Default output directory for PDF/DOCX/ZIP outputs
 ├── builders/
 │   ├── bg_remove/
 │   │   ├── __init__.py
-│   │   └── remover.py              # Direct ONNX inference & lazy rembg alpha matting
+│   │   └── remover.py              # Verified ONNX inference & lazy rembg alpha matting
 │   ├── compress_video/
 │   │   ├── __init__.py
 │   │   └── compress.py             # Multi-format compressor (MP4/MKV/MOV/WEBM) + VP9 mt
 │   └── pdf_tools/
 │       ├── __init__.py
-│       └── pdf_ops.py              # Merge, ZIP split/images, images->PDF, PDF<->DOCX
+│       └── pdf_ops.py              # Merge, ZIP split/images, streaming images->PDF, PDF<->DOCX
 ├── shared/
 │   ├── panels/
 │   │   ├── __init__.py
+│   │   ├── base_panel.py           # Shared BaseToolPanel & removable BatchQueueList
 │   │   ├── bg_panel.py             # Remove BG panel (checkerboard preview & clipboard)
 │   │   ├── compress_panel.py       # Compress Video panel (adaptive presets, formats & CPU)
 │   │   └── pdf_panel.py            # PDF Tools panel (thumbnails, zoom & PDF<->DOCX)
 │   ├── __init__.py
-│   ├── config_store.py             # Frozen-safe paths & config.json profile store
-│   ├── dropdown_select.py          # Custom dropdown widgets
-│   ├── job_footer.py               # Inline action bar, slim status bar & Log modal
+│   ├── config_store.py             # Atomic config.json profile store & schema validation
+│   ├── constants.py                # Shared enums, codec maps, and file extension sets
+│   ├── dialogs.py                  # Dark-themed modal input, confirm, and message dialogs
+│   ├── job_footer.py               # Pinned action bar, status bar & filterable Log modal
+│   ├── job_runner.py               # Thread-safe JobRunner & ProcessRegistry
+│   ├── logging_setup.py            # RotatingFileHandler & bounded UI log queue bridge
+│   ├── paths.py                    # Smart portable-first storage & writability probing
 │   ├── pdf_preview_modal.py        # Zoomable, pannable PDF & Image Sequence Inspector
-│   ├── profile_bar.py              # Slim preset toolbar & CRUD actions
+│   ├── profile_bar.py              # Slim preset toolbar, Revert & CRUD actions
 │   ├── quick_io.py                 # Drag-and-drop parsing, clipboard I/O & Explorer reveal
-│   ├── tool_bootstrap.py           # Automatic Windows FFmpeg/FFprobe downloader
-│   ├── ui_helpers.py               # Hover tooltips & worker log stream
-│   ├── ui_styles.py                # Dark slate theme tokens & card helpers
-│   ├── updater.py                  # Auto-versioning, GitHub Release checker & self-updater
-│   └── validators.py               # Path/filename sanitization & directory writability checks
+│   ├── security.py                 # HTTPS host allowlists, SHA-256 verification & safe ZIP extract
+│   ├── tool_bootstrap.py           # Pinned SHA-256 verified Windows FFmpeg downloader
+│   ├── ui_helpers.py               # Lifecycle-bound hover tooltips & stream helpers
+│   ├── ui_styles.py                # Immutable dark slate theme tokens & card helpers
+│   ├── updater.py                  # UpdateDialog UI & Markdown release notes viewer
+│   ├── updater_core.py             # GitHub Release fetcher & verified PowerShell self-updater
+│   ├── validators.py               # Path/filename sanitization & directory writability checks
+│   └── version.py                  # Lazy app version resolution & SemVer comparison
+├── tests/                          # Unit test suite (pytest)
 ├── build_exe.ps1                   # One-click PyInstaller build + ZIP + SHA-256 script
-├── SendTo_MediaUtilities.bat       # Optional Windows Explorer "Send To" launcher
 ├── gui.py                          # Main CustomTkinter application entry point
-├── requirements.txt                # Python package dependencies
+├── pyproject.toml                  # Project metadata, Ruff lint & Pytest configuration
+├── requirements.txt                # Runtime Python dependencies
+├── uv.lock                         # Locked dependency graph for reproducible builds
 └── README.md
 ```
 
 ## Quick Start (Portable Windows Build)
 
-1. Download `MediaUtilities-win64.zip` from the [Latest Release](https://www.google.com/search?q=https://github.com/Hakdoooooooooooog/media-utilities/releases/latest).
+1. Download `MediaUtilities-win64.zip` from the [Latest Release](https://github.com/Hakdoooooooooooog/media-utilities/releases/latest).
 2. Extract the archive to a permanent folder (keep `MediaUtilities.exe` and `_internal/` together).
 3. Double-click **`MediaUtilities.exe`**.
    - FFmpeg/FFprobe downloads automatically into `tools/ffmpeg/` on first launch if not already installed.
@@ -114,16 +127,16 @@ media-utilities/
 git clone https://github.com/Hakdoooooooooooog/media-utilities.git
 cd media-utilities
 
-uv venv
-# Windows (PowerShell): .venv\Scripts\Activate.ps1
-# Windows (Git Bash):   source .venv/Scripts/activate
-# macOS / Linux:        source .venv/bin/activate
-
-uv pip install -r requirements.txt
-python gui.py
+uv sync --frozen --group dev
+uv run python gui.py
 ```
 
-_(Optional Windows Explorer integration: drop a shortcut to `SendTo_MediaUtilities.bat` into `shell:sendto` to send files directly from right-click → **Send to**.)_
+### Lint & Tests
+
+```bash
+uv run ruff check .
+uv run pytest -v
+```
 
 ## Building the Portable `.exe` & Releasing
 
