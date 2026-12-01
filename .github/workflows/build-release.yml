@@ -60,10 +60,21 @@ jobs:
             dist/MediaUtilities-win64.zip.sha256
           retention-days: 14
 
+      - name: Extract tag release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          if (-not $notes) { $notes = "Release $tag" }
+          $notes | Out-File -FilePath "release_notes.md" -Encoding utf8
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: Media Utilities ${{ github.ref_name }}
+          body_path: release_notes.md
           generate_release_notes: true
           files: |
             dist/MediaUtilities-win64.zip
