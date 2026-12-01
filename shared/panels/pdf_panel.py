@@ -374,8 +374,8 @@ class PdfToolsPanel(ctk.CTkFrame):
         self._add_tooltip(chk, "Replace existing destination file(s) if they already exist.")
 
     def _bind_traces(self):
-        for v in (self.mode_var, self.ranges_var, self.extract_fmt_var, self.dpi_var, self.force_var, self.output_var):
-            v.trace_add("write", lambda *_a: self._on_change())
+        for v in (self.mode_var, self.extract_fmt_var, self.dpi_var, self.force_var):
+            v.trace_add("write", lambda *_a: None if self._suppress else self._on_change())
         self.ranges_var.trace_add("write", lambda *_a: self._on_range_text_edited())
         self.single_input_var.trace_add("write", lambda *_a: self._on_single_input_edited())
 
@@ -1215,7 +1215,11 @@ class PdfToolsPanel(ctk.CTkFrame):
         val = self.output_var.get().strip()
         default_val = self.default_output_for(self.files) if self.files else ""
         self._custom_output = bool(val) and os.path.normcase(val) != os.path.normcase(default_val)
-        self._on_change()
+        if val:
+            candidate = os.path.abspath(val) if os.path.isdir(val) else os.path.dirname(os.path.abspath(val))
+            if candidate and os.path.isdir(candidate) and os.path.normcase(candidate) != os.path.normcase(self.last_dir or ""):
+                self.last_dir = candidate
+                self._on_change()
 
     def _browse_output(self):
         if self._is_multi_output():

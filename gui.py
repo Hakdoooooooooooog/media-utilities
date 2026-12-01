@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import os
 import subprocess
 import sys
@@ -155,6 +156,8 @@ class MediaUtilitiesGUI(_BaseCTk):
 
         self._build_ui()
         self._bind_shortcuts_and_dnd()
+        self._last_saved_settings = normalize_settings(self._config_data["last_settings"])
+        self._last_written_json = json.dumps(self._config_data, sort_keys=True)
         self.apply_settings(self._config_data["last_settings"])
         self.flush_config(quiet=True)
 
@@ -254,7 +257,7 @@ class MediaUtilitiesGUI(_BaseCTk):
             self.panel_slot,
             DEFAULT_COMPRESS_DIR,
             self._on_setting_changed,
-            lambda: self.flush_config(False),
+            self._save_if_dirty,
             self.footer.append_log,
             self.add_tooltip,
         )
@@ -262,7 +265,7 @@ class MediaUtilitiesGUI(_BaseCTk):
             self.panel_slot,
             DEFAULT_BG_DIR,
             self._on_setting_changed,
-            lambda: self.flush_config(False),
+            self._save_if_dirty,
             self.footer.append_log,
             self.add_tooltip,
         )
@@ -270,7 +273,7 @@ class MediaUtilitiesGUI(_BaseCTk):
             self.panel_slot,
             DEFAULT_PDF_DIR,
             self._on_setting_changed,
-            lambda: self.flush_config(False),
+            self._save_if_dirty,
             self.footer.append_log,
             self.add_tooltip,
         )
@@ -429,7 +432,7 @@ class MediaUtilitiesGUI(_BaseCTk):
         self._schedule_scrollbar_sync()
 
         if tool == "Compress Video":
-            self.subtitle_label.configure(text="Target-size MP4 encoder  •  Drop files or Ctrl+V")
+            self.subtitle_label.configure(text="Target-size video encoder  •  Drop files or Ctrl+V")
             self.footer.run_btn.configure(text="Compress")
             self.badges.pack(side="top", anchor="e", pady=(5, 0))
         elif tool == "Remove BG":
@@ -445,10 +448,30 @@ class MediaUtilitiesGUI(_BaseCTk):
         self._switch_tool_ui(tool)
         self._on_setting_changed()
 
+    def _save_if_dirty(self, quiet: bool = False) -> bool:
+        if self._loading:
+            return False
+        current = normalize_settings(self.collect_settings())
+        if current == self._last_saved_settings:
+            return False
+        self._config_data["last_settings"] = current
+        self._last_saved_settings = current
+        return self.flush_config(quiet=quiet)
+
     def _on_setting_changed(self):
         if self._loading:
             return
         self.profile_bar.update_state()
+        current = normalize_settings(self.collect_settings())
+        if current == self._last_saved_settings:
+            if self._save_timer:
+                try:
+                    self.after_cancel(self._save_timer)
+                except Exception:
+                    pass
+                self._save_timer = None
+            return
+
         if self._save_timer:
             try:
                 self.after_cancel(self._save_timer)
@@ -458,23 +481,28 @@ class MediaUtilitiesGUI(_BaseCTk):
 
         def _write():
             self._save_timer = None
-            if not self._loading:
-                self._config_data["last_settings"] = self.collect_settings()
-                self.flush_config(False)
+            self._save_if_dirty(quiet=False)
 
         self.profile_bar.autosave_label.configure(text="Saving...", text_color="#60a5fa")
-        self._save_timer = self.after(200, _write)
+        self._save_timer = self.after(400, _write)
 
-    def flush_config(self, quiet: bool = False):
+    def flush_config(self, quiet: bool = False, force: bool = False) -> bool:
         try:
+            serialized = json.dumps(self._config_data, sort_keys=True)
+            if not force and serialized == self._last_written_json:
+                return False
             save_config_store(self._config_data)
+            self._last_written_json = serialized
+            self._last_saved_settings = normalize_settings(self._config_data.get("last_settings"))
             if not quiet:
                 self.profile_bar.autosave_label.configure(
                     text=f"Saved {datetime.now().strftime('%H:%M:%S')}", text_color="#56d364"
                 )
+            return True
         except Exception as exc:
             if not quiet:
                 self.footer.append_log(f"Save failed: {exc}", "WARN")
+            return False
 
     def _test_encoder(self, codec: str) -> bool:
         if not self.ffmpeg_bin:
@@ -685,8 +713,7 @@ class MediaUtilitiesGUI(_BaseCTk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _start_active_tool(self):
-        self._config_data["last_settings"] = self.collect_settings()
-        self.flush_config(True)
+        self._save_if_dirty(quiet=True)
         tool = self.tool_var.get()
 
         if tool == "Compress Video":
@@ -694,7 +721,10 @@ class MediaUtilitiesGUI(_BaseCTk):
             if not params:
                 return
             inputs, mb, out_p, max_h, threads = params
+            out_fmt = self.compress_panel.selected_output_format()
             preset = self.compress_panel.preset_var.get()
+            max_fps = self.compress_panel.selected_max_fps()
+            audio_kbps, mute_audio = self.compress_panel.selected_audio_option()
             use_gpu = self.compress_panel.gpu_var.get()
             use_hevc = self.compress_panel.hevc_var.get()
             auto_scale = self.compress_panel.auto_scale_var.get()
@@ -702,7 +732,7 @@ class MediaUtilitiesGUI(_BaseCTk):
             out_dir = self.compress_panel.last_dir
 
             self.footer.append_log(
-                f"Compress ({len(inputs)} file(s)) | Target: {mb} MB | Preset: {preset}", "INFO"
+                f"Compress ({len(inputs)} file(s)) | {out_fmt.upper()} | Target: {mb} MB | Preset: {preset}", "INFO"
             )
 
             def _run_compress():
@@ -722,10 +752,14 @@ class MediaUtilitiesGUI(_BaseCTk):
                         target_mb=mb,
                         output_path=out_p if total == 1 else None,
                         output_dir=out_dir,
+                        output_format=out_fmt,
                         preset=preset,
+                        audio_kbps=audio_kbps,
+                        mute_audio=mute_audio,
                         use_gpu=use_gpu,
                         use_hevc=use_hevc,
                         max_height=max_h,
+                        max_fps=max_fps,
                         auto_scale=auto_scale,
                         threads=threads,
                         force=force,
@@ -870,8 +904,7 @@ class MediaUtilitiesGUI(_BaseCTk):
                 self.after_cancel(self._scroll_sync_timer)
             except Exception:
                 pass
-        self._config_data["last_settings"] = self.collect_settings()
-        self.flush_config(True)
+        self._save_if_dirty(quiet=True)
         self.destroy()
 
 

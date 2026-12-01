@@ -322,8 +322,8 @@ class RemoveBgPanel(ctk.CTkFrame):
             self.copy_last_result()
 
     def _bind_traces(self):
-        for v in (self.model_var, self.color_var, self.matting_var, self.force_var, self.output_var):
-            v.trace_add("write", lambda *_a: self._on_change())
+        for v in (self.model_var, self.color_var, self.matting_var, self.force_var):
+            v.trace_add("write", lambda *_a: None if self._suppress else self._on_change())
         self.input_var.trace_add("write", lambda *_a: self._on_input_changed())
 
     def apply_norm(self, norm: dict):
@@ -342,13 +342,7 @@ class RemoveBgPanel(ctk.CTkFrame):
             self._suppress = False
 
     def collect_dict(self) -> dict:
-        out_val = self.output_var.get().strip()
-        if out_val and os.path.isdir(out_val):
-            out_dir = os.path.abspath(out_val)
-        elif out_val:
-            out_dir = os.path.dirname(os.path.abspath(out_val))
-        else:
-            out_dir = self.last_dir
+        out_dir = os.path.abspath(self.last_dir or self.default_dir)
         return {
             "bg_model": self.model_var.get(),
             "bg_alpha_matting": bool(self.matting_var.get()),
@@ -363,8 +357,13 @@ class RemoveBgPanel(ctk.CTkFrame):
         )
 
     def _on_manual_output(self, _e=None):
-        self._custom_output = bool(self.output_var.get().strip())
-        self._on_change()
+        val = self.output_var.get().strip()
+        self._custom_output = bool(val)
+        if val:
+            candidate = os.path.abspath(val) if os.path.isdir(val) else os.path.dirname(os.path.abspath(val))
+            if candidate and os.path.isdir(candidate) and os.path.normcase(candidate) != os.path.normcase(self.last_dir or ""):
+                self.last_dir = candidate
+                self._on_change()
 
     def _on_input_changed(self):
         if self._suppress:

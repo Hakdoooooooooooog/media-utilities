@@ -4,10 +4,23 @@ import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
 
-from builders.compress_video.compress import NVENC_PRESET_MAP, choose_auto_audio_kbps, probe_video, resolve_target_height
-from shared.config_store import DEFAULT_SETTINGS
+from builders.compress_video.compress import (
+    NVENC_PRESET_MAP,
+    OUTPUT_FORMATS,
+    choose_auto_audio_kbps,
+    probe_video,
+    resolve_target_height,
+)
+from shared.config_store import DEFAULT_SETTINGS, VALID_AUDIO_BITRATES, VALID_MAX_FPS
 from shared.quick_io import VIDEO_EXTS
-from shared.validators import dedupe_and_filter_files, sanitize_filename, sanitize_output_dir_path, sanitize_output_file_path, validate_writable_dir, validate_positive_float
+from shared.validators import (
+    dedupe_and_filter_files,
+    sanitize_filename,
+    sanitize_output_dir_path,
+    sanitize_output_file_path,
+    validate_positive_float,
+    validate_writable_dir,
+)
 from shared.ui_styles import (
     BORDER_SUBTLE,
     ENTRY_STYLE,
@@ -27,6 +40,8 @@ from shared.ui_styles import (
 )
 
 QUICK_MB_PRESETS = ("8", "25", "50", "100")
+FORMAT_LABELS = [f.upper() for f in OUTPUT_FORMATS]
+MAX_HEIGHT_OPTIONS = ["Auto", "2160", "1080", "720", "480", "360"]
 
 
 class CompressVideoPanel(ctk.CTkFrame):
@@ -73,8 +88,11 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.input_var = tk.StringVar()
         self.output_var = tk.StringVar()
         self.target_mb_var = tk.StringVar(value=DEFAULT_SETTINGS["target_mb"])
+        self.output_format_var = tk.StringVar(value=DEFAULT_SETTINGS["output_format"])
         self.preset_var = tk.StringVar(value=DEFAULT_SETTINGS["preset"])
         self.max_height_var = tk.StringVar(value=DEFAULT_SETTINGS["max_height"])
+        self.max_fps_var = tk.StringVar(value=DEFAULT_SETTINGS["max_fps"])
+        self.audio_bitrate_var = tk.StringVar(value=DEFAULT_SETTINGS["audio_bitrate"])
         self.threads_var = tk.StringVar(value=DEFAULT_SETTINGS["threads"])
         self.gpu_var = tk.BooleanVar(value=DEFAULT_SETTINGS["use_gpu"])
         self.hevc_var = tk.BooleanVar(value=DEFAULT_SETTINGS["use_hevc"])
@@ -85,8 +103,36 @@ class CompressVideoPanel(ctk.CTkFrame):
         cpus = os.cpu_count() or 4
         return ["Auto"] + [str(n) for n in (2, 4, 6, 8, 12, 16) if n <= cpus]
 
+    def selected_output_format(self) -> str:
+        fmt = self.output_format_var.get().strip().lower()
+        return fmt if fmt in OUTPUT_FORMATS else "mp4"
+
+    def selected_max_fps(self) -> int | None:
+        raw = self.max_fps_var.get().strip()
+        if raw == "Original":
+            return None
+        if raw.startswith("Auto"):
+            return 60
+        try:
+            return int(raw)
+        except ValueError:
+            return 60
+
+    def selected_audio_option(self) -> tuple[int | None, bool]:
+        """Returns (audio_kbps_or_None, mute_audio)."""
+        raw = self.audio_bitrate_var.get().strip()
+        if raw == "Mute":
+            return 0, True
+        if raw == "Auto":
+            return None, False
+        digits = raw.lower().rstrip("k")
+        try:
+            return int(digits), False
+        except ValueError:
+            return None, False
+
     def _build(self):
-        # 1. Source & Output card (zero outer horizontal margin so it aligns flush with header/footer)
+        # 1. Source & Output card
         files_card = make_card(self, pady=(0, 10))
 
         in_hdr = ctk.CTkFrame(files_card, fg_color="transparent")
@@ -103,7 +149,8 @@ class CompressVideoPanel(ctk.CTkFrame):
         in_row = ctk.CTkFrame(files_card, fg_color="transparent")
         in_row.pack(fill="x", padx=14, pady=(0, 10))
         in_entry = ctk.CTkEntry(
-            in_row, textvariable=self.input_var, placeholder_text="Select or drop one or more MP4 / MKV / MOV files...",
+            in_row, textvariable=self.input_var,
+            placeholder_text="Select or drop one or more video files (MP4 / MKV / MOV / WEBM / AVI)...",
             **ENTRY_STYLE,
         )
         in_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -115,9 +162,13 @@ class CompressVideoPanel(ctk.CTkFrame):
         out_hdr.pack(fill="x", padx=14, pady=(0, 4))
         out_lbl = ctk.CTkLabel(out_hdr, text="Output", font=FONT_SECTION, text_color=TEXT_PRIMARY, anchor="w")
         out_lbl.pack(side="left")
-        ctk.CTkLabel(
-            out_hdr, text="defaults to compressed/<name>_compressed.mp4", font=FONT_MICRO, text_color=TEXT_MUTED
-        ).pack(side="left", padx=(8, 0))
+        self.output_hint_label = ctk.CTkLabel(
+            out_hdr,
+            text=f"defaults to compressed/<name>_compressed.{self.selected_output_format()}",
+            font=FONT_MICRO,
+            text_color=TEXT_MUTED,
+        )
+        self.output_hint_label.pack(side="left", padx=(8, 0))
 
         out_row = ctk.CTkFrame(files_card, fg_color="transparent")
         out_row.pack(fill="x", padx=14, pady=(0, 14))
@@ -132,7 +183,7 @@ class CompressVideoPanel(ctk.CTkFrame):
             command=self._browse_output,
         )
         browse_out.pack(side="right")
-        self._add_tooltip([out_lbl, self.output_entry, browse_out], "Output MP4 path (or folder when batching).")
+        self._add_tooltip([out_lbl, self.output_entry, browse_out], "Output video path (or folder when batching).")
 
         # 2. Target Size & Encoding Options card
         opts_card = make_card(self, pady=(0, 4))
@@ -180,7 +231,7 @@ class CompressVideoPanel(ctk.CTkFrame):
         )
         self.accordion_btn.pack(side="right")
 
-        # Clean full-width estimate strip (never floats awkwardly)
+        # Clean full-width estimate strip
         est_strip = ctk.CTkFrame(opts_card, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=7)
         est_strip.pack(fill="x", padx=14, pady=(0, 12))
         ctk.CTkLabel(est_strip, text="Estimated Output:", font=FONT_SMALL_BOLD, text_color=TEXT_SECONDARY).pack(
@@ -191,7 +242,7 @@ class CompressVideoPanel(ctk.CTkFrame):
         )
         self.estimate_label.pack(side="left", fill="x", expand=True, padx=(0, 10), pady=7)
 
-        # Collapsible Advanced section
+        # Collapsible Advanced section (2 clean rows x 3 columns + toggles)
         self.accordion_body = ctk.CTkFrame(
             opts_card, fg_color=INPUT_BG, border_width=1, border_color=BORDER_SUBTLE, corner_radius=8
         )
@@ -199,26 +250,68 @@ class CompressVideoPanel(ctk.CTkFrame):
         grid.pack(fill="x", padx=10, pady=(10, 4))
         grid.columnconfigure((0, 1, 2), weight=1)
 
-        ctk.CTkLabel(grid, text="Preset", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(row=0, column=0, padx=6, pady=(0, 3), sticky="w")
+        # Row 0-1: Output Format | Preset | Max Height
+        fmt_lbl = ctk.CTkLabel(grid, text="Output Format", font=FONT_SMALL, text_color=TEXT_SECONDARY)
+        fmt_lbl.grid(row=0, column=0, padx=6, pady=(0, 3), sticky="w")
+        fmt_menu = ctk.CTkOptionMenu(
+            grid, values=FORMAT_LABELS, variable=self.output_format_var,
+            command=lambda _v: self._on_format_changed(), **MENU_STYLE
+        )
+        fmt_menu.grid(row=1, column=0, padx=6, pady=(0, 8), sticky="ew")
+        self._add_tooltip(
+            [fmt_lbl, fmt_menu],
+            "MP4 (universal), MKV (archival), MOV (Apple/editing), or WEBM (VP9 + Opus for web).",
+        )
+
+        ctk.CTkLabel(grid, text="Preset", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(
+            row=0, column=1, padx=6, pady=(0, 3), sticky="w"
+        )
         ctk.CTkOptionMenu(
             grid, values=list(NVENC_PRESET_MAP.keys()), variable=self.preset_var,
             command=lambda _v: self._on_change(), **MENU_STYLE
-        ).grid(row=1, column=0, padx=6, pady=(0, 6), sticky="ew")
+        ).grid(row=1, column=1, padx=6, pady=(0, 8), sticky="ew")
 
-        ctk.CTkLabel(grid, text="Max Height", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(row=0, column=1, padx=6, pady=(0, 3), sticky="w")
+        ctk.CTkLabel(grid, text="Max Height", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(
+            row=0, column=2, padx=6, pady=(0, 3), sticky="w"
+        )
         ctk.CTkOptionMenu(
-            grid, values=["Auto", "2160", "1080", "720", "480"], variable=self.max_height_var,
+            grid, values=MAX_HEIGHT_OPTIONS, variable=self.max_height_var,
             command=lambda _v: self._on_change(), **MENU_STYLE
-        ).grid(row=1, column=1, padx=6, pady=(0, 6), sticky="ew")
+        ).grid(row=1, column=2, padx=6, pady=(0, 8), sticky="ew")
+
+        # Row 2-3: Max FPS | Audio Bitrate | CPU Threads
+        fps_lbl = ctk.CTkLabel(grid, text="Max FPS", font=FONT_SMALL, text_color=TEXT_SECONDARY)
+        fps_lbl.grid(row=2, column=0, padx=6, pady=(0, 3), sticky="w")
+        fps_menu = ctk.CTkOptionMenu(
+            grid, values=list(VALID_MAX_FPS), variable=self.max_fps_var,
+            command=lambda _v: self._on_change(), **MENU_STYLE
+        )
+        fps_menu.grid(row=3, column=0, padx=6, pady=(0, 6), sticky="ew")
+        self._add_tooltip(
+            [fps_lbl, fps_menu],
+            "Cap frame rate (e.g. 30 fps saves significant bitrate on 60 fps clips; never upsamples).",
+        )
+
+        aud_lbl = ctk.CTkLabel(grid, text="Audio Bitrate", font=FONT_SMALL, text_color=TEXT_SECONDARY)
+        aud_lbl.grid(row=2, column=1, padx=6, pady=(0, 3), sticky="w")
+        aud_menu = ctk.CTkOptionMenu(
+            grid, values=list(VALID_AUDIO_BITRATES), variable=self.audio_bitrate_var,
+            command=lambda _v: self._on_change(), **MENU_STYLE
+        )
+        aud_menu.grid(row=3, column=1, padx=6, pady=(0, 6), sticky="ew")
+        self._add_tooltip(
+            [aud_lbl, aud_menu],
+            "Stereo 48 kHz AAC (or Opus for WEBM). Choose Mute to strip audio and give 100% bitrate to video.",
+        )
 
         cpus = os.cpu_count() or 4
         ctk.CTkLabel(grid, text=f"CPU Threads (max {cpus})", font=FONT_SMALL, text_color=TEXT_SECONDARY).grid(
-            row=0, column=2, padx=6, pady=(0, 3), sticky="w"
+            row=2, column=2, padx=6, pady=(0, 3), sticky="w"
         )
         ctk.CTkOptionMenu(
             grid, values=self._thread_options(), variable=self.threads_var,
             command=lambda _v: self._on_change(), **MENU_STYLE
-        ).grid(row=1, column=2, padx=6, pady=(0, 6), sticky="ew")
+        ).grid(row=3, column=2, padx=6, pady=(0, 6), sticky="ew")
 
         toggles = ctk.CTkFrame(self.accordion_body, fg_color="transparent")
         toggles.pack(fill="x", padx=14, pady=(4, 12))
@@ -240,20 +333,39 @@ class CompressVideoPanel(ctk.CTkFrame):
 
     def _bind_traces(self):
         for v in (
-            self.target_mb_var, self.preset_var, self.max_height_var, self.threads_var,
-            self.gpu_var, self.hevc_var, self.auto_scale_var, self.force_var, self.output_var,
+            self.target_mb_var, self.output_format_var, self.preset_var, self.max_height_var,
+            self.max_fps_var, self.audio_bitrate_var, self.threads_var,
+            self.gpu_var, self.hevc_var, self.auto_scale_var, self.force_var,
         ):
-            v.trace_add("write", lambda *_a: self._on_change())
-        self.target_mb_var.trace_add("write", lambda *_a: self.refresh_estimate())
-        self.max_height_var.trace_add("write", lambda *_a: self.refresh_estimate())
-        self.auto_scale_var.trace_add("write", lambda *_a: self.refresh_estimate())
-        self.force_var.trace_add("write", lambda *_a: self.refresh_estimate())
+            v.trace_add("write", lambda *_a: None if self._suppress else self._on_change())
+        for v in (
+            self.target_mb_var, self.output_format_var, self.max_height_var,
+            self.max_fps_var, self.audio_bitrate_var, self.auto_scale_var, self.force_var,
+        ):
+            v.trace_add("write", lambda *_a: self.refresh_estimate())
         self.input_var.trace_add("write", lambda *_a: self._on_input_changed())
+
+    def _on_format_changed(self):
+        fmt = self.selected_output_format()
+        self.output_hint_label.configure(text=f"defaults to compressed/<name>_compressed.{fmt}")
+        cur_out = self.output_var.get().strip()
+        if cur_out and not self.queued_files and not os.path.isdir(cur_out):
+            root, ext = os.path.splitext(cur_out)
+            if ext.lower().lstrip(".") in OUTPUT_FORMATS:
+                self._suppress = True
+                try:
+                    self.output_var.set(f"{root}.{fmt}")
+                finally:
+                    self._suppress = False
+        if self._capabilities_ready:
+            self.sync_codec_options()
+        self.refresh_estimate()
+        self._on_change()
 
     def load_files(self, paths: list[str], log_selection: bool = True):
         valid, dupes, invalid = dedupe_and_filter_files(paths, (), VIDEO_EXTS)
         if dupes or invalid:
-            self._log(f'Filtered video selection (skipped {dupes} duplicate(s), {invalid} unsupported/empty).', 'WARN')
+            self._log(f"Filtered video selection (skipped {dupes} duplicate(s), {invalid} unsupported/empty).", "WARN")
         if not valid:
             return
         if len(valid) == 1:
@@ -280,7 +392,8 @@ class CompressVideoPanel(ctk.CTkFrame):
                 text=f"Batch: {len(valid)} videos • {total_mb:.1f} MB total", text_color="#60a5fa"
             )
             self.estimate_label.configure(
-                text=f"{len(valid)} files -> ~{self.target_mb_var.get().strip()} MB each", text_color="#60a5fa"
+                text=f"{len(valid)} files -> ~{self.target_mb_var.get().strip()} MB each ({self.selected_output_format().upper()})",
+                text_color="#60a5fa",
             )
             if log_selection:
                 self._log(f"Queued {len(valid)} videos for batch compression.", "INFO")
@@ -296,9 +409,17 @@ class CompressVideoPanel(ctk.CTkFrame):
         self._suppress = True
         try:
             self.target_mb_var.set(norm["target_mb"])
+            fmt_val = norm.get("output_format", "MP4")
+            self.output_format_var.set(fmt_val if fmt_val in FORMAT_LABELS else "MP4")
+            self.output_hint_label.configure(
+                text=f"defaults to compressed/<name>_compressed.{self.selected_output_format()}"
+            )
             self.preset_var.set(norm["preset"])
-            valid_h = ["Auto", "2160", "1080", "720", "480"]
-            self.max_height_var.set(norm["max_height"] if norm["max_height"] in valid_h else "Auto")
+            self.max_height_var.set(norm["max_height"] if norm["max_height"] in MAX_HEIGHT_OPTIONS else "Auto")
+            fps_val = norm.get("max_fps", "Auto (cap 60)")
+            self.max_fps_var.set(fps_val if fps_val in VALID_MAX_FPS else "Auto (cap 60)")
+            aud_val = norm.get("audio_bitrate", "Auto")
+            self.audio_bitrate_var.set(aud_val if aud_val in VALID_AUDIO_BITRATES else "Auto")
             valid_t = self._thread_options()
             self.threads_var.set(norm["threads"] if norm["threads"] in valid_t else "Auto")
             self.gpu_var.set(norm["use_gpu"])
@@ -316,17 +437,14 @@ class CompressVideoPanel(ctk.CTkFrame):
         self.refresh_estimate()
 
     def collect_dict(self) -> dict:
-        out_val = self.output_var.get().strip()
-        if out_val and os.path.isdir(out_val):
-            out_dir = os.path.abspath(out_val)
-        elif out_val:
-            out_dir = os.path.dirname(os.path.abspath(out_val))
-        else:
-            out_dir = self.last_dir
+        out_dir = os.path.abspath(self.last_dir or self.default_dir)
         return {
             "target_mb": self.target_mb_var.get().strip() or DEFAULT_SETTINGS["target_mb"],
+            "output_format": self.output_format_var.get(),
             "preset": self.preset_var.get(),
             "max_height": self.max_height_var.get(),
+            "max_fps": self.max_fps_var.get(),
+            "audio_bitrate": self.audio_bitrate_var.get(),
             "threads": self.threads_var.get(),
             "use_gpu": bool(self.gpu_var.get()),
             "use_hevc": bool(self.hevc_var.get()),
@@ -368,20 +486,29 @@ class CompressVideoPanel(ctk.CTkFrame):
     def sync_codec_options(self, badges=None):
         self._suppress = True
         try:
-            use_hevc = self.hevc_var.get()
-            if use_hevc and not self.has_libx265 and self.gpu_encoders[True] is not None:
-                self.gpu_var.set(True)
-            avail = self.gpu_encoders.get(use_hevc)
-            if avail is None:
-                self.gpu_var.set(False)
+            is_webm = self.selected_output_format() == "webm"
+            if is_webm:
                 self.gpu_chk.configure(state="disabled")
-                if badges:
-                    badges.set_gpu(None, False)
+                self.hevc_chk.configure(state="disabled")
             else:
-                self.gpu_chk.configure(state="normal")
-                vendor, codec = avail
-                if badges:
-                    badges.set_gpu(f"{vendor.upper()} ({codec})", bool(self.gpu_var.get()))
+                hevc_ok = self.has_libx265 or (self.gpu_encoders[True] is not None)
+                self.hevc_chk.configure(state="normal" if hevc_ok else "disabled")
+                if not hevc_ok:
+                    self.hevc_var.set(False)
+                use_hevc = self.hevc_var.get()
+                if use_hevc and not self.has_libx265 and self.gpu_encoders[True] is not None:
+                    self.gpu_var.set(True)
+                avail = self.gpu_encoders.get(use_hevc)
+                if avail is None:
+                    self.gpu_var.set(False)
+                    self.gpu_chk.configure(state="disabled")
+                    if badges:
+                        badges.set_gpu(None, False)
+                else:
+                    self.gpu_chk.configure(state="normal")
+                    vendor, codec = avail
+                    if badges:
+                        badges.set_gpu(f"{vendor.upper()} ({codec})", bool(self.gpu_var.get()))
         finally:
             self._suppress = False
         self.refresh_estimate()
@@ -403,11 +530,17 @@ class CompressVideoPanel(ctk.CTkFrame):
 
     def default_output_for(self, input_path: str) -> str:
         stem = sanitize_filename(os.path.splitext(os.path.basename(input_path))[0], fallback="video")
-        return os.path.join(os.path.abspath(self.last_dir or self.default_dir), f"{stem}_compressed.mp4")
+        ext = self.selected_output_format()
+        return os.path.join(os.path.abspath(self.last_dir or self.default_dir), f"{stem}_compressed.{ext}")
 
     def _on_manual_output(self, _e=None):
-        self._custom_output = bool(self.output_var.get().strip())
-        self._on_change()
+        val = self.output_var.get().strip()
+        self._custom_output = bool(val)
+        if val:
+            candidate = os.path.abspath(val) if os.path.isdir(val) else os.path.dirname(os.path.abspath(val))
+            if candidate and os.path.isdir(candidate) and os.path.normcase(candidate) != os.path.normcase(self.last_dir or ""):
+                self.last_dir = candidate
+                self._on_change()
 
     def _on_input_changed(self):
         if self._suppress:
@@ -489,6 +622,7 @@ class CompressVideoPanel(ctk.CTkFrame):
                 self._log(f"Batch output folder: {folder}", "INFO")
             return
 
+        fmt = self.selected_output_format()
         cur = self.output_var.get().strip()
         in_p = self.input_var.get().strip()
         if cur:
@@ -498,14 +632,34 @@ class CompressVideoPanel(ctk.CTkFrame):
             sug = self.default_output_for(in_p)
             init_dir, init_file = os.path.dirname(sug), os.path.basename(sug)
         else:
-            init_dir, init_file = self.last_dir, "output_compressed.mp4"
+            init_dir, init_file = self.last_dir, f"output_compressed.{fmt}"
 
         os.makedirs(init_dir, exist_ok=True)
+        ft_map = {
+            "mp4": ("MP4 video", "*.mp4"),
+            "mkv": ("MKV video", "*.mkv"),
+            "mov": ("MOV video", "*.mov"),
+            "webm": ("WebM video", "*.webm"),
+        }
+        ordered_fts = [ft_map[fmt]] + [v for k, v in ft_map.items() if k != fmt] + [("All files", "*.*")]
         path = filedialog.asksaveasfilename(
-            title="Save Output As", initialdir=init_dir, initialfile=init_file,
-            defaultextension=".mp4", filetypes=[("MP4 files", "*.mp4"), ("All files", "*.*")],
+            title="Save Output As",
+            initialdir=init_dir,
+            initialfile=init_file,
+            defaultextension=f".{fmt}",
+            filetypes=ordered_fts,
         )
         if path:
+            chosen_ext = os.path.splitext(path)[1].lower().lstrip(".")
+            if chosen_ext in OUTPUT_FORMATS and chosen_ext != fmt:
+                self._suppress = True
+                try:
+                    self.output_format_var.set(chosen_ext.upper())
+                    self.output_hint_label.configure(text=f"defaults to compressed/<name>_compressed.{chosen_ext}")
+                finally:
+                    self._suppress = False
+                if self._capabilities_ready:
+                    self.sync_codec_options()
             self.output_var.set(path)
             self.last_dir = os.path.dirname(os.path.abspath(path))
             self._custom_output = True
@@ -515,9 +669,10 @@ class CompressVideoPanel(ctk.CTkFrame):
     def refresh_estimate(self):
         if not hasattr(self, "estimate_label"):
             return
+        fmt_u = self.selected_output_format().upper()
         if self.queued_files:
             self.estimate_label.configure(
-                text=f"{len(self.queued_files)} files -> ~{self.target_mb_var.get().strip()} MB each",
+                text=f"{len(self.queued_files)} files -> ~{self.target_mb_var.get().strip()} MB each ({fmt_u})",
                 text_color="#60a5fa",
             )
             return
@@ -542,7 +697,14 @@ class CompressVideoPanel(ctk.CTkFrame):
 
         total_kbps = (target_mb * 8192 * 0.95) / self._duration_s
         has_a = True if self._has_audio is None else self._has_audio
-        a_kbps = 0 if not has_a else choose_auto_audio_kbps(total_kbps)
+        chosen_a, muted = self.selected_audio_option()
+        if not has_a or muted:
+            a_kbps = 0
+            a_lbl = "muted" if muted else "no audio"
+        else:
+            a_kbps = chosen_a if chosen_a is not None else choose_auto_audio_kbps(total_kbps)
+            a_lbl = f"{a_kbps}k audio"
+
         v_kbps = int(total_kbps - a_kbps)
         if v_kbps < 50:
             self.estimate_label.configure(text=f"Target too small ({v_kbps}k video bitrate)", text_color=ERR_TEXT)
@@ -551,11 +713,16 @@ class CompressVideoPanel(ctk.CTkFrame):
         res_s = ""
         if self._height is not None:
             max_h = None if self.max_height_var.get() == "Auto" else int(self.max_height_var.get())
-            eff_h = resolve_target_height(self._height, v_kbps, self.hevc_var.get(), max_h, self.auto_scale_var.get())
+            eff_he = self.hevc_var.get() or (fmt_u == "WEBM")
+            eff_h = resolve_target_height(self._height, v_kbps, eff_he, max_h, self.auto_scale_var.get())
             res_s = f"  •  {self._height}p → {eff_h}p" if eff_h < self._height else f"  •  {eff_h}p"
 
+        fps_cap = self.selected_max_fps()
+        fps_s = f"  •  ≤{fps_cap}fps" if fps_cap is not None and fps_cap < 60 else ""
+
         self.estimate_label.configure(
-            text=f"~{target_mb:.1f} MB  •  {v_kbps}k video / {a_kbps}k audio{res_s}", text_color="#60a5fa"
+            text=f"{fmt_u}  •  ~{target_mb:.1f} MB  •  {v_kbps}k video / {a_lbl}{res_s}{fps_s}",
+            text_color="#60a5fa",
         )
 
     def cancel_timers(self):
@@ -578,12 +745,13 @@ class CompressVideoPanel(ctk.CTkFrame):
         if not inputs:
             messagebox.showerror("Invalid Input", "Select one or more valid input video files.")
             return None
+        fmt = self.selected_output_format()
         try:
             mb = validate_positive_float(self.target_mb_var.get(), "Target Size (MB)", min_val=0.1, max_val=50_000.0)
             if len(inputs) > 1:
                 out_p = sanitize_output_dir_path(self.output_var.get())
             else:
-                out_p = sanitize_output_file_path(self.output_var.get(), ".mp4", inputs)
+                out_p = sanitize_output_file_path(self.output_var.get(), f".{fmt}", inputs)
         except ValueError as err:
             messagebox.showerror("Invalid Settings", str(err))
             return None

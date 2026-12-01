@@ -1,6 +1,6 @@
 # Media Utilities
 
-A fast, offline-first desktop utility suite built with Python and CustomTkinter for target-size MP4 video compression, local image background removal, and PDF/DOCX document operations.
+A fast, offline-first desktop utility suite built with Python and CustomTkinter for target-size video compression (`MP4`, `MKV`, `MOV`, `WEBM`), local image background removal, and PDF/DOCX document operations.
 
 [Download Latest Portable Windows Build (.exe)](https://www.google.com/search?q=https://github.com/Hakdoooooooooooog/media-utilities/releases/latest)
 
@@ -13,14 +13,15 @@ A fast, offline-first desktop utility suite built with Python and CustomTkinter 
   - **Sanitized Paths & Custom Output Folders:** Codebase-wide input/output validation (`shared/validators.py`) strips invalid filename characters, filters duplicate/unsupported inputs, checks folder writability before starting jobs, and remembers custom output directories cleanly across new files.
   - **One-Click Output Handoff:** **Reveal Output** highlights the exact generated file in Windows Explorer (or opens the output folder).
   - **Built-In Auto-Updater:** Displays the current version pill in the status bar, checks GitHub Releases on startup or on click, previews formatted Markdown release notes, verifies `.sha256` checksums, and updates portable Windows `.exe` builds in place while preserving `config.json`, `.u2net/`, `tools/`, and all outputs.
-  - **Persistent Profiles:** Auto-saves settings to `config.json` with reusable presets (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) and live `Saved` / `● Modified` status.
+  - **Diff-Gated Auto-Save & Profiles:** Persists real configuration changes to `config.json` with reusable presets (`Save`, `New`, `Duplicate`, `Rename`, `Delete`) and a `400ms` JSON-diffed auto-save that ignores ephemeral UI actions (dropping files, clicking PDF page checkboxes, or changing filenames within the same folder).
 
-- **Target-Size MP4 Compression (`builders/compress_video/compress.py`):**
+- **Target-Size Video Compression (`builders/compress_video/compress.py`):**
   - Compresses single videos or multi-file batches (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.m4v`, `.flv`, `.wmv`, `.ts`, `.m2ts`, `.mts`, `.mpg`, `.mpeg`, `.3gp`, `.ogv`) to a target file size (MB) with a 5% container overhead buffer and quick-pick preset chips (`8 MB`, `25 MB`, `50 MB`, `100 MB`).
-  - **Broad Cross-Platform Playback Hardening:** Automatically enforces even dimensions, square pixel aspect ratio (`setsar=1`), 8-bit `yuv420p` H.264 High profile (or `hvc1`-tagged HEVC), stereo 48 kHz AAC audio with adaptive bitrate tiers (`48k`–`128k`), 60 fps capping on >60 fps clips, `+faststart` streaming headers, and safe stream mapping that strips embedded cover art, subtitles, and QuickTime timecode tracks.
+  - **Multi-Format Output & Advanced Controls:** Choose **Output Format** (`MP4`, `MKV`, `MOV`, or VP9+Opus `WEBM`), **Preset**, **Max Height** (`Auto` down to `360p`), **Max FPS** (`Auto (cap 60)`, `Original`, `60`, `30`, `24`), **Audio Bitrate** (`Auto`, `192k`–`48k`, or `Mute` to allocate 100% of the target size to video), and **CPU Threads**—all reflected in the live bitrate estimate and saved in presets.
+  - **Broad Cross-Platform Playback Hardening:** Automatically enforces even dimensions, square pixel aspect ratio (`setsar=1`), 8-bit `yuv420p` H.264 High profile (or `hvc1`-tagged HEVC), stereo 48 kHz AAC/Opus audio, `+faststart` streaming headers (MP4/MOV), and safe stream mapping that strips embedded cover art, subtitles, and QuickTime timecode tracks.
   - **Resilient Probing & Encoding:** Handles rotated mobile clips, headerless WebM/MKV durations (packet-count fallback), Unicode paths on Windows, and automatically falls back from GPU (`NVENC`, `AMF`, `QSV`) to 2-pass CPU (`libx264`/`libx265`) if a hardware encoder fails on an unusual input.
   - **Auto-Bootstrap on Windows:** Automatically downloads and extracts static `ffmpeg.exe` and `ffprobe.exe` into `tools/ffmpeg/` on first launch if FFmpeg is not installed.
-  - Outputs to `compressed/<name>_compressed.mp4` by default.
+  - Outputs to `compressed/<name>_compressed.<ext>` by default.
 
 - **Local Image Background Removal (`builders/bg_remove/remover.py`):**
   - Runs `u2netp`, `u2net`, and `isnet-general-use` directly through `onnxruntime` for ~1–2s cold-start cutouts without eager `pymatting`/`numba` JIT delays.
@@ -48,7 +49,7 @@ media-utilities/
 ├── .numba_cache/                   # Optional Numba JIT cache for Alpha Matting (gitignored)
 ├── tools/ffmpeg/                   # Auto-downloaded Windows FFmpeg/FFprobe (gitignored)
 ├── bg_removed/                     # Default output directory for cutouts
-├── compressed/                     # Default output directory for compressed MP4s
+├── compressed/                     # Default output directory for compressed videos
 ├── pdf_out/                        # Default output directory for PDF/DOCX/ZIP outputs
 ├── builders/
 │   ├── bg_remove/
@@ -56,7 +57,7 @@ media-utilities/
 │   │   └── remover.py              # Direct ONNX inference & lazy rembg alpha matting
 │   ├── compress_video/
 │   │   ├── __init__.py
-│   │   └── compress.py             # Compatibility-hardened target-size MP4 compressor
+│   │   └── compress.py             # Multi-format target-size compressor (MP4/MKV/MOV/WEBM)
 │   └── pdf_tools/
 │       ├── __init__.py
 │       └── pdf_ops.py              # Merge, ZIP split/images, images->PDF, PDF<->DOCX
@@ -64,7 +65,7 @@ media-utilities/
 │   ├── panels/
 │   │   ├── __init__.py
 │   │   ├── bg_panel.py             # Remove BG panel (checkerboard preview & clipboard)
-│   │   ├── compress_panel.py       # Compress Video panel (MB chips & batching)
+│   │   ├── compress_panel.py       # Compress Video panel (formats, FPS, audio & batching)
 │   │   └── pdf_panel.py            # PDF Tools panel (thumbnails, zoom & PDF<->DOCX)
 │   ├── __init__.py
 │   ├── config_store.py             # Frozen-safe paths & config.json profile store
@@ -136,8 +137,8 @@ This automatically stamps `shared/_version.py` from the latest Git tag (or `-Ver
 Push a semantic version tag and GitHub Actions (`.github/workflows/release.yml`) automatically stamps the version, builds the Windows `.exe` + ZIP + `.sha256`, and creates a **Draft Release** ready for review:
 
 ```bash
-git tag -a v1.0.6 -m "Release v1.0.6"
-git push origin v1.0.6
+git tag -a v1.0.7 -m "Release v1.0.7"
+git push origin v1.0.7
 ```
 
 ## CLI & Python Module Usage
@@ -145,11 +146,14 @@ git push origin v1.0.6
 ### Command-Line Video Compression
 
 ```bash
-# Compress a video to ~25 MB using default CPU settings
+# Compress a video to ~25 MB MP4 using default CPU settings
 python -m builders.compress_video.compress input.mp4 25
 
-# Compress with GPU acceleration, HEVC, and a 720p cap
-python -m builders.compress_video.compress input.mp4 50 --gpu --hevc --max-height 720
+# Compress to WebM (VP9 + Opus), cap at 30 fps and 720p, with muted audio
+python -m builders.compress_video.compress input.mp4 15 --format webm --max-height 720 --max-fps 30 --mute
+
+# Compress to MKV with GPU acceleration and HEVC
+python -m builders.compress_video.compress input.mp4 50 --format mkv --gpu --hevc
 ```
 
 ### Python API
@@ -167,7 +171,7 @@ from builders.pdf_tools.pdf_ops import (
     split_pdf_to_individual_pdfs,
 )
 
-compress_to_target_size("sample.mp4", target_mb=25, use_gpu=True)
+compress_to_target_size("sample.mp4", target_mb=25, output_format="mp4", max_fps=30, use_gpu=True)
 remove_image_background("portrait.jpg", model="u2netp", force=True)
 merge_pdfs(["doc1.pdf", "doc2.pdf"], force=True)
 split_extract_pdf("report.pdf", page_ranges="1-2, 5", force=True)

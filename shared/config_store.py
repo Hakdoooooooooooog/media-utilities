@@ -2,7 +2,7 @@ import json
 import os
 import sys
 
-from builders.compress_video.compress import NVENC_PRESET_MAP
+from builders.compress_video.compress import NVENC_PRESET_MAP, OUTPUT_FORMATS
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -21,11 +21,17 @@ VALID_PDF_MODES = (
     "DOCX to PDF",
 )
 
+VALID_MAX_FPS = ("Auto (cap 60)", "Original", "60", "30", "24")
+VALID_AUDIO_BITRATES = ("Auto", "192k", "128k", "96k", "64k", "48k", "Mute")
+
 DEFAULT_SETTINGS: dict = {
     "tool": "Compress Video",
     "target_mb": "85",
+    "output_format": "MP4",
     "preset": "medium",
     "max_height": "Auto",
+    "max_fps": "Auto (cap 60)",
+    "audio_bitrate": "Auto",
     "threads": "Auto",
     "use_gpu": False,
     "use_hevc": False,
@@ -57,10 +63,20 @@ def normalize_settings(raw: dict | None) -> dict:
         else "Compress Video"
     )
     merged["target_mb"] = str(merged["target_mb"])
+    fmt_up = str(merged["output_format"] or "MP4").strip().upper()
+    merged["output_format"] = fmt_up if fmt_up.lower() in OUTPUT_FORMATS else "MP4"
     merged["preset"] = (
         str(merged["preset"]) if str(merged["preset"]) in NVENC_PRESET_MAP else "medium"
     )
     merged["max_height"] = str(merged["max_height"])
+    merged["max_fps"] = (
+        str(merged["max_fps"]) if str(merged["max_fps"]) in VALID_MAX_FPS else "Auto (cap 60)"
+    )
+    merged["audio_bitrate"] = (
+        str(merged["audio_bitrate"])
+        if str(merged["audio_bitrate"]) in VALID_AUDIO_BITRATES
+        else "Auto"
+    )
     merged["threads"] = str(merged["threads"])
     merged["use_gpu"] = bool(merged["use_gpu"])
     merged["use_hevc"] = bool(merged["use_hevc"])
